@@ -253,7 +253,7 @@ fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow
     {
         let budget = MemoryBudget::new(limit);
         let scopes = (0..12)
-            .map(|_| auxiliary_scope(1500, &budget))
+            .map(|_| auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget))
             .collect::<anyhow::Result<Vec<_>>>()?;
         assert_eq!(budget.used(), 12 * (limit / 96).clamp(4 << 20, 32 << 20));
         let fifos = ["up0", "up1", "up2", "up3"]
@@ -272,6 +272,7 @@ fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow
             false,
             InterfaceRole::Lan,
             honk_netstack::TxCaps::NONE,
+            honk_netstack::CongestionControl::Cubic,
             &budget,
         )?;
         let plan = config::fleet_ports(
@@ -510,12 +511,14 @@ async fn stacked_host_auxiliary_and_bond_owners_leave_room_for_live_udp() -> any
         false,
         InterfaceRole::Lan,
         honk_netstack::TxCaps::NONE,
+        honk_netstack::CongestionControl::Cubic,
         &budget,
     )?;
     assert!(realm.tracks_tcp() && !realm.local_eligible());
     let mut scopes = vec![PacketRealmPlan::from((realm, owners))];
     for _ in 0..12 {
-        scopes.push(auxiliary_scope(1500, &budget)?.into());
+        scopes
+            .push(auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget)?.into());
     }
     let _fifos = ["up0", "up1", "up2", "up3"]
         .map(|name| tcx_aux::reserve_host_fifo_budget(&budget, 4, name).unwrap());
@@ -924,6 +927,35 @@ fn standby_failure_preserves_link_evidence() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn gateway_zone_revalidation_failure_preserves_context_and_notrack() {
+    let budget = MemoryBudget::new(8 << 20);
+    let diagnostics = Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap();
+    coordinator::gateway_zone_revalidation(Ok(()), false, &diagnostics).unwrap();
+    assert!(!diagnostics.notrack_observed());
+    let message = "nonzero or unproven nft CT zone";
+    let failure = io::Error::new(io::ErrorKind::InvalidData, message);
+    let error = coordinator::gateway_zone_revalidation(Err(failure), true, &diagnostics)
+        .expect_err("zone failure must propagate");
+    let mut lost = false;
+    let mut abandon = false;
+    let error = MaintenanceError::from(error).apply(&mut lost, || abandon = true);
+    assert!(
+        !lost && !abandon,
+        "zone failure must remain Fatal rather than TopologyLost"
+    );
+    assert_eq!(
+        error.downcast_ref::<&str>().copied(),
+        Some(coordinator::GATEWAY_ZONE_REVALIDATION)
+    );
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().to_string(),
+        message
+    );
+    let status = serde_json::json!(crate::stats::read::XdpWire(diagnostics, false));
+    assert_eq!(status["notrack_observed"], true);
 }
 
 #[test]

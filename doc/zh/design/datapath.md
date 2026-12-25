@@ -106,6 +106,7 @@ Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall �
 | 完整 vnet+IP record 长度 | 内核已接受该记录。驱动在下次取包或本轮结束时释放暂存报文的租约。这不等于远端交付或 TCP ACK。 |
 | EAGAIN/EWOULDBLOCK | 原 lease、metadata、bytes、scope、FlowId 保持在该类别队首，注册 writable 后重试该记录。 |
 | EINTR | 保留同一 lease、metadata 和 bytes，在有限 syscall 预算内重试/让出。 |
+| ENOBUFS/ENOMEM | 在本地记为写压丢包（`TunOutput::Dropped`，计入 `x-honk.tun_write_pressure_drops`，不计入 `tx_packets`）；连续丢包达到 `ENOBUFS_STREAK_LIMIT = 4` 后，裸 TUN 启动 1 ms 仅限输出的 `pressure_retry` 退避（RX 保持活跃），多队列 TUN 则协作让出调度。 |
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |
 | 其他错误 | 致命 owner I/O failure，不回退后端或由其他 executor 重放；模糊提交结果保持模糊。 |
 
@@ -161,7 +162,7 @@ routing {
 
 启动时用**同一份 RTNL 快照**分拣 `LanSpec`（名称及可选位）并构造物理布局。合规的以太网 LAN 和仅限物理捕获的 WAN 走 AF_XDP；不合规的以太网根接口不会回退到 TCX。合规的 `ARPHRD_NONE` LAN 走 TCX ingress 和私有 TUN，至少需要一个物理根接口。`?` 仅允许等待缺失的裸 IP LAN，不能用于以太网。就绪前 `tcx_aux` 会再次检查：必需的 `wg0` 在查询时消失，或挂载时返回 `ENODEV`，均拒绝启动；合规但未启用的接口可等待。`wg0?` 可以从缺失状态启动。就绪后两种写法都可在合规设备重建后热重绑。
 
-在 Endpoint 命令循环开放前，只要准入了辅助 L3 LAN 或 Host 接口，后端就设置 `has_gateway_auxiliary`，不依赖当前绑定。因此即使仅配置 Host、接口仍在等待或 `dns_projection` 为 `false`，重载也要求持有网关重载句柄。`same_device_setup` 将省略后端和显式 TC 视为等价。切换后端、修改 TUN 设备配置、改变 XDP 有序 LAN/WAN/Host 列表（包括 `?`）或 `xsk`、`workers`、`dns_projection` 的生效值都须重启。`poll_mode` 和 `busy_poll` 可热重载。
+在 Endpoint 命令循环开放前，只要准入了辅助 L3 LAN 或 Host 接口，后端就设置 `has_gateway_auxiliary`，不依赖当前绑定。因此即使仅配置 Host、接口仍在等待或 `dns_projection` 为 `false`，重载也要求持有网关重载句柄。`same_device_setup` 将省略后端和显式 TC 视为等价。切换后端、修改 TUN 设备配置、改变 XDP 有序 LAN/WAN/Host 列表（包括 `?`）或 `xsk`、`workers`、`dns_projection`、`tcp_congestion_control` 的生效值都须重启。`poll_mode` 和 `busy_poll` 可热重载。
 
 每个 Port 为 retained RX slot 预留 `R * 1024` 字节，其中 `R = min(rx_frames, ring_size)`。这些内存与 UMEM 及其他 capture 资源共用捕获预算（`CAPTURE_MEMORY` 是 384 MiB 回退值）。见 `honk-xsk/src/port/rx.rs::RetainedRxSlots::{layout,new}` 与 `honk-core/src/xdp/config.rs::prepare`。
 
@@ -215,7 +216,7 @@ Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整�
 
 IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` 或 `CLOSE` 时重新判定策略。回复流量、引用报文和进行中的连接保留原归属。
 
-仅支持 zone 0。启动和运行期检查发现 nft 或 legacy zone 非零或无法确认时均会失败。协调器每秒检查 IPv4 与 IPv6 的 legacy raw 表，已观测到 `notrack` 也不跳过；这是周期采样，不是防火墙事务屏障。先在线程自身的网络命名空间读取表名，能确认表不存在时不打开 raw socket，也不请求加载模块。`notrack` 本身只告警一次并设置 `notrack_observed`，不关闭 DNS 投影。
+仅支持 zone 0。启动和运行期检查发现 nft 或 legacy zone 非零或无法确认时均会失败。nftables 通知套接字报 `ENOBUFS` 后，网关仍会完整检查 zone；若转储中断，或规则集变更导致找不到引用的集合，nftables 盘点最多进行 3 轮（含首次）。协调器每秒检查 IPv4 与 IPv6 的 legacy raw 表，已观测到 `notrack` 也不跳过；这是周期采样，不是防火墙事务屏障。先在线程自身的网络命名空间读取表名，能确认表不存在时不打开 raw socket，也不请求加载模块。`notrack` 本身只告警一次并设置 `notrack_observed`，不关闭 DNS 投影。
 
 网关的 4,096 项事实表以导出代号和规范化目的地址为键（24 字节）。目的地址哈希选择 64 个分片之一，代号数组的值区共 4,096 字节。权限变弱时只撤销受影响的分片；表满时可轮转所有活动分片并回收旧行。 辅助绑定关闭时取消尚未完成的查询。已准入工作排空后，旧绑定不能更新所有者、写网关表或回包；其他入口已经学到的事实不受影响。
 

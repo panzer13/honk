@@ -285,6 +285,7 @@ impl PreparedAux {
         optional: bool,
         realm: u32,
         index: usize,
+        cc: honk_netstack::CongestionControl,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
         Self::prepare(
@@ -293,6 +294,7 @@ impl PreparedAux {
             Self::device_name(index),
             None,
             optional,
+            cc,
             AuxLinkWatch::new(root)?,
             root,
         )
@@ -304,6 +306,7 @@ impl PreparedAux {
         index: usize,
         capture_interfaces: impl ExactSizeIterator<Item = &'a str>,
         sibling_hosts: impl Iterator<Item = &'a str> + Clone,
+        cc: honk_netstack::CongestionControl,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
         ensure!(
@@ -317,17 +320,20 @@ impl PreparedAux {
             Self::host_device_name(index),
             Some(host_count),
             true,
+            cc,
             AuxLinkWatch::new_host(root, capture_interfaces, sibling_hosts)?,
             root,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         name: &str,
         realm: u32,
         inner_name: String,
         host_count: Option<usize>,
         optional: bool,
+        cc: honk_netstack::CongestionControl,
         watch: AuxLinkWatch,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
@@ -335,7 +341,7 @@ impl PreparedAux {
             .and_then(|link| startup_link(link, true, optional))
             .with_context(|| format!("admit auxiliary interface {name}"))?;
         let mtu = link.map_or(1280, |link| link.mtu);
-        let (scope, owner) = auxiliary_scope(mtu, root)?;
+        let (scope, owner) = auxiliary_scope(mtu, cc, root)?;
         let auxiliary_budget = scope
             .auxiliary_budget()
             .context("missing auxiliary slice")?;
@@ -465,12 +471,14 @@ impl PreparedAux {
         let timer = None;
         tokio::pin!(timer);
         poll_fn(|cx| {
-            let more = owner.driver.service_closing(cx, Instant::now());
+            let now = Instant::now();
+            let more = owner.driver.service_closing(cx, now);
             if owner.driver.is_returned() {
                 return Poll::Ready(());
             }
             if more
-                || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready()
+                || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), now, cx)
+                    .is_ready()
             {
                 cx.waker().wake_by_ref();
             }
@@ -503,9 +511,10 @@ impl PreparedAux {
             _ = shutdown.wait() => return Ok(()),
             result = activate => result.with_context(|| format!("{kind} activation cancelled"))?,
             _ = poll_fn(|cx| {
-                let more = owner.driver.service(cx, Instant::now());
+                let now = Instant::now();
+                let more = owner.driver.service(cx, now);
                 if owner.endpoints.is_closing() { return Poll::Ready(()); }
-                if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
+                if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), now, cx).is_ready() { cx.waker().wake_by_ref(); }
                 Poll::Pending
             }) => return Ok(()),
         }
@@ -579,7 +588,7 @@ impl PreparedAux {
                             Err(e) => return Poll::Ready(Event::Lost(e.into())),
                         }
                     }
-                    if tun::pump::poll_deadline(check.as_mut(), due, cx).is_ready() {
+                    if tun::pump::poll_deadline(check.as_mut(), due, Instant::now(), cx).is_ready() {
                         return Poll::Ready(Event::Check);
                     }
                     let more = if matches!(state, State::Active | State::Refreshing) {
@@ -598,7 +607,7 @@ impl PreparedAux {
                             Err(error) => return Poll::Ready(Event::Lost(error)),
                         }
                     } else { owner.driver.service(cx, Instant::now()) };
-                    if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
+                    if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), Instant::now(), cx).is_ready() { cx.waker().wake_by_ref(); }
                     Poll::Pending
                 }) => event,
             };
@@ -1139,7 +1148,7 @@ mod tests {
         use honk_datapath::buffer::TxClass;
 
         let root = MemoryBudget::new(32 << 20);
-        let (scope, owner) = auxiliary_scope(1500, &root)?;
+        let (scope, owner) = auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &root)?;
         let auxiliary = scope.auxiliary_budget().unwrap();
         let _records = Records::new(auxiliary, "honk-host-0".len() + "up".len())?;
         assert_eq!(root.used(), 4 << 20);

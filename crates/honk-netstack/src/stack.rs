@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::ops::{BitOr, BitOrAssign, Range};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::accept::Refuse;
 use crate::flow::{self, Flow, FourTuple, Ports, Table, TimeWait};
@@ -31,8 +31,18 @@ pub use rx::ReceiveOptions;
 pub(crate) use rx::SourceReport;
 pub use transmit_iov::IovTransmit;
 
+/// Sender-side TCP congestion control, for both active and passive opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CongestionControl {
+    #[default]
+    Cubic,
+    /// BBRv3 (draft-ietf-ccwg-bbr-07). Adds one fixed-size allocation per TCP flow.
+    Bbr,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub congestion_control: CongestionControl,
     pub mtu: u16,
     pub local_v4: Option<Ipv4Addr>,
     pub local_v6: Option<Ipv6Addr>,
@@ -60,11 +70,14 @@ pub struct Config {
     /// (two chunks plus the descriptor floor, about 9 KiB) stays small; the floor is accounting
     /// only, an idle flow holds no chunk.
     pub tcp_chunk: Option<usize>,
+    /// Orphan `FIN_WAIT_2` lifetime after the local application closes; defaults to 60 s.
+    pub fin_wait2_timeout: Duration,
 }
 
 impl Config {
     pub fn new(secret: [u8; 32]) -> Config {
         Config {
+            congestion_control: CongestionControl::Cubic,
             mtu: 1420,
             local_v4: None,
             local_v6: None,
@@ -77,6 +90,7 @@ impl Config {
             icmp_limits: IcmpLimits::default(),
             fragment_limits: FragmentLimits::default(),
             tcp_chunk: None,
+            fin_wait2_timeout: crate::tcp::TIME_WAIT,
             mode: Mode::Endpoint,
             half_open_max: 1024,
             half_open_per_source: 128,
@@ -549,6 +563,11 @@ impl Stack {
         self.overhead.as_ref().map_or(0, MemoryReservation::bytes) + self.table.source_reserved()
     }
 
+    /// Whether a passive open can reach the capacity checks (not a capacity probe).
+    pub fn accepting(&self) -> bool {
+        self.accepting
+    }
+
     /// Gates only new passive TCP admission; existing delivery and output remain active.
     pub fn set_accepting(&mut self, accepting: bool) {
         self.accepting = accepting;
@@ -588,7 +607,7 @@ impl Stack {
         let queues = max_slots.max(16).checked_mul(3)?;
         std::mem::size_of::<Self>()
             .checked_add(Table::overhead_bound(max_slots)?)?
-            .checked_add(tcp.checked_mul(Tcb::overhead_bound()?)?)?
+            .checked_add(tcp.checked_mul(Tcb::overhead_bound(cfg.congestion_control)?)?)?
             .checked_add(collection_peak::<FlowId>(queues)?.checked_mul(6)?)?
             .checked_add(Timers::overhead_bound(max_slots)?)?
             .checked_add(collection_peak::<Control>(
@@ -646,6 +665,7 @@ impl Stack {
                 continue;
             }
             slot.scheduled = None;
+            let mut refreshed_tw = false;
             match slot.flow.as_mut() {
                 Some(Flow::Tcp(t)) => t.timer(now),
                 Some(Flow::TimeWait(t)) if t.expiry <= now && !t.ack_due => {
@@ -654,9 +674,13 @@ impl Stack {
                     continue;
                 }
                 Some(Flow::TimeWait(t)) if t.expiry <= now => {
-                    t.expiry = now + crate::tcp::TIME_WAIT;
+                    t.expiry = t.expiry.max(now + crate::tcp::TIME_WAIT);
+                    refreshed_tw = true;
                 }
                 _ => {}
+            }
+            if refreshed_tw {
+                self.table.touch_timewait(index);
             }
             self.sync(index, now);
         }
@@ -876,7 +900,7 @@ mod tests {
         assert_eq!(stack.table.slots.len(), 1);
         assert_eq!(stack.tcp_write(first, b"stale"), Err(StreamError::Stale));
         assert!(
-            std::mem::size_of::<Tcb>() <= 1024,
+            std::mem::size_of::<Tcb>() <= 1016,
             "idle state excludes rings' separately allocated storage ({} bytes)",
             std::mem::size_of::<Tcb>()
         );

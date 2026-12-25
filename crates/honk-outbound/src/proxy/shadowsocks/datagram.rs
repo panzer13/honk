@@ -1,7 +1,7 @@
 use super::*;
 use crate::proxy::{AtomicDatagrams, MAX_NATIVE_DATAGRAMS as CAP};
 use std::cell::RefCell;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 
@@ -11,7 +11,7 @@ thread_local! {
 }
 
 impl SsUdpTransport {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn send_segmented(&self, slab: &[u8], stride: u16, gso: &mut bool) -> io::Result<usize> {
         let io = honk_io::udp::BackendKind::Epoll;
         let peer = self.server_addr.into();
@@ -30,11 +30,12 @@ impl SsUdpTransport {
         io.send_segmented(&self.socket, &peer, slab, stride, gso)
     }
 
-    pub(super) fn try_send(
+    fn try_send(
         &self,
         target: SocketAddr,
         domain: Option<&str>,
         payloads: &[&[u8]],
+        padding_len: impl Fn(u16, usize) -> usize,
     ) -> io::Result<usize> {
         self.socket
             .try_io(Interest::WRITABLE, || {
@@ -50,7 +51,11 @@ impl SsUdpTransport {
                     buf.clear();
                     let mut spans = [(0, 0); CAP];
                     let mut len = 0;
-                    let width = if cfg!(target_os = "linux") { CAP } else { 1 };
+                    let width = if cfg!(any(target_os = "linux", target_os = "android")) {
+                        CAP
+                    } else {
+                        1
+                    };
                     let mut batch = match &self.crypto {
                         SsUdpCrypto::V2022(s) => Some(s.tx_batch()),
                         SsUdpCrypto::Legacy(_) => None,
@@ -58,7 +63,10 @@ impl SsUdpTransport {
                     for data in payloads.iter().take(width) {
                         let start = buf.len();
                         let result = match (&self.crypto, &mut batch) {
-                            (_, Some(seal)) => seal(buf, socks, target.port(), data),
+                            (_, Some(seal)) => {
+                                let padding = padding_len(target.port(), data.len());
+                                seal(buf, socks, padding, data)
+                            }
                             (SsUdpCrypto::Legacy(c), None) => c.seal(buf, socks, data),
                             _ => unreachable!(),
                         };
@@ -73,7 +81,7 @@ impl SsUdpTransport {
                         }
                     }
                     drop(batch);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
                     if len > 1
                         && !self.gso_refused.load(Ordering::Relaxed)
                         && spans[len - 1].1 <= 65_507
@@ -95,9 +103,29 @@ impl SsUdpTransport {
                         let (start, end) = spans[i];
                         [&buf[start..end]]
                     })
+                    .map_err(|e| {
+                        crate::socket_error::PhysicalSocketError::annotate(self.server_addr.ip(), e)
+                    })
                 })
             })
             .map_err(crate::proxy::send_size_refusal)
+    }
+    pub(super) fn poll_batch(
+        &self,
+        cx: &mut Context<'_>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        payloads: &[&[u8]],
+        padding_len: impl Fn(u16, usize) -> usize + Copy,
+    ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
+        assert!(!payloads.is_empty());
+        loop {
+            ready!(self.socket.poll_send_ready(cx))?;
+            match self.try_send(target, domain, payloads, padding_len) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return Poll::Ready(result.map_err(Into::into)),
+            }
+        }
     }
 }
 
@@ -109,13 +137,6 @@ impl AtomicDatagrams for SsUdpTransport {
         domain: Option<&str>,
         payloads: &[&[u8]],
     ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
-        assert!(!payloads.is_empty());
-        loop {
-            ready!(self.socket.poll_send_ready(cx))?;
-            match self.try_send(target, domain, payloads) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result.map_err(Into::into)),
-            }
-        }
+        self.poll_batch(cx, target, domain, payloads, Ss2022UdpSession::padding_len)
     }
 }

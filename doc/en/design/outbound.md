@@ -175,7 +175,7 @@ is not interchangeable with missing UDP support.
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
 | `wireguard` | Inner TCP flow in a userspace WireGuard tunnel | One inner UDP socket per client source, addressing every allowed destination |
-| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through a Trojan, VMess UoT v2, native VLESS or QUIC exit; a configured Trojan or VMess UoT v2 exit also supports shared sources |
+| `chain` | Each hop after the entry uses the preceding hop’s stream or datagrams. See [Proxy chains](#proxy-chains) | UDP exits include Shadowsocks, Trojan, VMess UoT v2, native VLESS and QUIC. Configured chains can share a source association with a Shadowsocks, Trojan or VMess UoT v2 exit. |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
 from one `MultiTargetTransport`: one marked socket connected to the server and
@@ -948,7 +948,8 @@ DoH3 uses `quiche::h3`. Hysteria2 keeps its own `hysteria2/h3.rs` auth exchange:
 
 `client_config(node, alpn, QuicClientOptions)` prepares ECH, keepalive, congestion, receive windows and path MTU.
 `bbr` maps to `Bbr2Gcongestion` with BBRv3 parameters. Setting `HONK_QUIC_BBR=v1` warns once and uses that same controller.
-A positive Hysteria2 upload rate selects Brutal. See [QUIC socket tuning](../reference/cli.md#honk_quic_gso).
+As the 65,536-packet tracking limit approaches, quiche pauses data sends to reserve space for control packets.
+See [QUIC socket tuning](../reference/cli.md#honk_quic_gso).
 
 ### BoringSSL crypto backend
 
@@ -1003,7 +1004,7 @@ its UDP-over-stream fallback where protocol heartbeat datagrams are unavailable.
 | --- | --- | --- | --- |
 | TUIC v5 (`src/proxy/tuic.rs`) | TLS-exporter authentication on a uni stream; one TCP bi stream per flow | QUIC datagrams, fragmentation, and uni-stream fallback when datagrams are unavailable | 10 s heartbeat; default 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB, with node overrides |
 | Juicity (`src/proxy/juicity.rs`, verified juicity-rs server interop) | ALPN `h3`; TLS-exporter auth; bi-stream header `[network][trojanc metadata]` | One bi stream per client source; opened once with `[network=3][metadata]`, then `[metadata][u16 length][payload]` records in both directions, each naming its own destination or source | Upstream juicity/juicity-rs default BBR; 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB |
-| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | A positive `hy2_up_mbps` selects the fork’s fixed-rate Brutal controller, otherwise BBR; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
+| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | Start on BBR. Apply the [negotiated upload rate](../reference/nodes.md#hysteria2) once after authentication, before sharing the connection. In Brutal mode quiche raises pacing by up to 25% to compensate for loss and sets the congestion window to `max(2 × pacing rate × smoothed RTT, 10 × MSS)`. Default 8/8 MiB receive windows with connection auto-tuning. |
 
 The Go `juicity-server` v0.4.3 has an implementation-specific UDP relay limit.
 Its 1,500-byte requested buffer is rounded to 2,048 bytes, and the server
@@ -1284,13 +1285,19 @@ admission limits, pinned entry address, logical dial start and progress, and
 absolute deadline. A REALITY entry performs its ordinary retry inside
 `dial_runtime`.
 
+A UDP chain of two to four hops can end in one or more Shadowsocks servers. `descriptor::udp_carrier_index` identifies the hop that sends UDP to the first of these servers. In an all-Shadowsocks chain, the entry sends UDP to the second hop. The sending hop checks the next server’s port against its UDP policy.
+
+honk seals the datagram from the exit back toward the sending hop. The innermost layer names the application destination. Each outer layer names the next server, so the preceding hop can resolve an unpinned name. The sending hop’s payload limit includes all headers and padding.
+
+honk opens replies from the outermost layer inward. At each layer it checks the server port, verifies the address for numeric or pinned servers and authenticates the payload. The innermost layer supplies the reply source. Configured chains with a Shadowsocks exit can share a UDP association across destinations for the same client source.
+
 For UDP, a stream exit frames packets over the last stream; a QUIC exit opens its protocol's UDP association on the captured prefix connection.
 The framing handler checks the requested UDP port and uses its existing reply
 validation. Eligible tunneled VLESS uses native framing even with `auto`.
 
 `descriptor::carries_udp(UdpPath)` checks `Own(node)` for a node or one-hop
 collapse and `Tunneled { exit }` for terminal framing in a multi-hop path.
-On a stream-only UDP path, even the entry must meet the later-stream requirements. Each adjacent pair must provide the next hop's required carrier, and the bound handlers must be executable.
+For chains that use streams throughout and end in Trojan, VMess UoT v2 or native VLESS, the entry also needs to support dialing over an existing stream. honk checks that each hop provides the transport the next hop needs and that the required handlers are available.
 Configured chains with Trojan or eligible VMess UoT v2 exits expose the `tunneled_shared` slot. Their installed
 source association owns one receiver and its original path admission, while
 endpoint views settle per-flow Score. Multi-hop group routes and tunneled VLESS
@@ -1310,8 +1317,8 @@ A group [`exit`](../reference/groups.md#exit) turns a selected leaf into a route
 selection path, innermost first. Only adjacent equal hops collapse. A route is a
 selection result, not a configured node, so it has no `NodeRuntime`.
 `ProxyRegistry::dial_ref` sends `DialRef::Route` to
-`ChainHandler::dial_route_tcp`, and `ProxyRegistry::dial_udp_route` sends UDP to
-`ChainHandler::dial_route_udp`, both over a `RouteRuntime`
+`ChainHandler::dial_route_tcp`, and `ProxyRegistry::prepare_udp_route` sends UDP to
+`ChainHandler::prepare_route_udp`, both over a `RouteRuntime`
 (`src/runtime/route.rs`), which borrows the hop runtimes of the generation that dials it. Each generation
 caches at most `MAX_ROUTE_RUNTIMES` (4096) of them and dials past that limit
 over an uncached one. The hop-by-hop rules above apply unchanged. Routes skip
@@ -1373,9 +1380,9 @@ budget below stays process-wide, while the tunnel-count cap applies per registry
 routinely reuse one key pair across many endpoints (WARP-style); those are different peers and each gets its own
 tunnel. A runtime acquiring a tunnel gets the live one when the tunnel settings are identical, and otherwise
 replaces it: the incumbent is closed and its flows see `RuntimeClosed`, not a `NodeFailure` (a reload that changes
-only MTU or keepalive keeps the node ID, so the previous generation's draining flows must not be scored against it).
+only MTU, keepalive or `wg_tcp_congestion_control` keeps the node ID, so the previous generation's draining flows must not be scored against it).
 Settings are everything except `network` (which only gates UDP flows): endpoint, keys, addresses, MTU, keepalive,
-reserved bytes and allowed IPs.
+reserved bytes, allowed IPs and TCP congestion control.
 
 This deliberately includes reload successors and DNS-fork runtimes, which otherwise own fresh protocol state: a fork
 opening its own session would invalidate the handshakes of the business runtime's tunnel. The owner task belongs to the registry, not to

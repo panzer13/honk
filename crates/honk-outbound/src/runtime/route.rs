@@ -99,7 +99,15 @@ impl RouteRuntime {
         prefixes: Arc<QuicPrefixes>,
         cached: bool,
     ) -> Option<Self> {
-        let get = |id: &uuid::Uuid| nodes.get(id).cloned();
+        Self::with_hops(ids, |id| nodes.get(id).cloned(), prefixes, cached)
+    }
+
+    pub(super) fn with_hops(
+        ids: &[uuid::Uuid],
+        get: impl Fn(&uuid::Uuid) -> Option<Arc<NodeRuntime>>,
+        prefixes: Arc<QuicPrefixes>,
+        cached: bool,
+    ) -> Option<Self> {
         let hops = match ids {
             [a, b] => RouteHops::Two([get(a)?, get(b)?]),
             [a, b, c] => RouteHops::Three([get(a)?, get(b)?, get(c)?]),
@@ -142,13 +150,17 @@ impl RouteRuntime {
         Ok(node)
     }
 
+    pub(super) fn retire_private(&self) {
+        self.prefixes.retire();
+    }
+
     pub(super) async fn close_private(&self) {
         self.prefixes.close(true).await;
     }
 
     /// Intrinsic UDP capability of the entire captured hop sequence.
     pub fn udp_capable(&self) -> bool {
-        crate::descriptor::tunneled_hops_carry_udp(self.hops(), |hop| Some(hop.node.as_ref()))
+        crate::descriptor::udp_carrier_index(self.hops(), |hop| Some(hop.node.as_ref())).is_some()
     }
 
     /// The hop runtimes, entry first.

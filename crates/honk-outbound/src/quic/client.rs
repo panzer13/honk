@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter, canonical_direct_peer};
@@ -36,17 +37,18 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         server_host: impl Into<String>,
         server_port: u16,
         config: Arc<QuicClientConfig>,
-        runtime: Option<&crate::runtime::QuicRuntime>,
+        runtime: Option<(&crate::runtime::QuicRuntime, bool)>,
     ) -> Self {
         Self {
             server_host: server_host.into(),
             server_port,
             config,
-            prefix: runtime.and_then(|r| r.prefix.clone()),
+            prefix: runtime
+                .and_then(|(r, detached)| r.prefix.clone().map(|p| (p, detached.into()))),
             udp_filter_factory: None,
             flow_control_profiles: runtime.map_or_else(
                 || Arc::new(AdaptiveFlowProfiles::default()),
-                |r| r.flow_control_profiles(),
+                |(r, _)| r.flow_control_profiles(),
             ),
             task_scope: crate::runtime::TaskScope::capture(),
             #[cfg(feature = "socket-protect")]
@@ -59,6 +61,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 quality: None,
                 closed: false,
             }),
+        }
+    }
+
+    pub(crate) fn promote(&self) {
+        if let Some((_, detached)) = &self.prefix {
+            detached.store(false, Ordering::Release);
         }
     }
 
@@ -174,10 +182,18 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         #[cfg(feature = "socket-protect")]
         drop(state);
 
-        let (conn, socket, ipv6) =
-            if let Some(prefix) = &self.prefix {
+        // Box the cold dial path so cached connection reuse does not copy it.
+        Box::pin(async {
+            let (conn, socket, ipv6) = if let Some((prefix, detached)) = &self.prefix {
                 let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
-                let packet = prefix.open(remote, domain, connect_timeout).await?;
+                let packet = prefix
+                    .open(
+                        remote,
+                        domain,
+                        connect_timeout,
+                        detached.load(Ordering::Acquire),
+                    )
+                    .await?;
                 prefix.live()?;
                 let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
                 let conn = QuicConnection::start_packet(
@@ -208,7 +224,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
 
                 let raced = crate::address_race::race_resolved_addrs(
             &addrs,
-            crate::util::has_socket_protection_error,
+            |e: &anyhow::Error| crate::util::socket_protection_terminal(e.as_ref()),
             |server_addr| {
                 let ipv6 = server_addr.is_ipv6();
                 let dial_config = self.config.clone();
@@ -293,58 +309,60 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 };
                 (conn, Some(socket), ipv6)
             };
-        let mut close_guard = ConnectionCloseGuard(Some(conn.clone()));
-        let ctx = match setup(conn.clone()).await {
-            Ok(ctx) => ctx,
-            Err(error) => {
-                close_guard.0 = None;
-                conn.close(0, b"setup failed");
-                return Err(crate::proxy::quic_carrier_error(error));
+            let mut close_guard = ConnectionCloseGuard(Some(conn.clone()));
+            let ctx = match setup(conn.clone()).await {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    close_guard.0 = None;
+                    conn.close(0, b"setup failed");
+                    return Err(crate::proxy::quic_carrier_error(error));
+                }
+            };
+            if self.prefix.is_none() {
+                crate::runtime::flow_observation::milestone(
+                    crate::runtime::flow_observation::Milestone::TransportReady,
+                );
             }
-        };
-        if self.prefix.is_none() {
-            crate::runtime::flow_observation::milestone(
-                crate::runtime::flow_observation::Milestone::TransportReady,
-            );
-        }
-        #[cfg(feature = "socket-protect")]
-        let mut state = self.state.lock().await;
-        epoch.check()?;
-        if let Some(prefix) = &self.prefix {
-            prefix.live()?;
-        }
-        state.network_epoch = epoch;
-        if state.quality.is_some() {
-            on_publish(&ctx, &conn);
-        }
-        close_guard.0 = None;
-        let registry = Arc::downgrade(&self.connections);
-        let id = conn.stable_id();
-        let monitor = Arc::new(spawn_quic_client_connection_monitor(
-            conn.clone(),
-            Arc::clone(&self.flow_control_profiles),
-            ipv6,
-            move || untrack(&registry, id),
-            state.quality.clone(),
-        ));
-        let ctx = Arc::new(TrackedState {
-            protocol: ctx,
-            monitor: Arc::clone(&monitor),
-            connections: Arc::downgrade(&self.connections),
-            _prefix_tasks: self.prefix.as_ref().and_then(|_| self.task_scope.owner()),
-        });
-        let previous = self
-            .connections
-            .lock()
-            .insert(id, (monitor, Arc::downgrade(&ctx)));
-        drop(previous);
-        // A peer close can finish the monitor before its entry is published.
-        if conn.close_reason().is_some() {
-            untrack(&ctx.connections, id);
-        }
-        state.socket = socket;
-        state.conn = Some(Arc::clone(&ctx));
-        Ok((conn, ctx))
+            #[cfg(feature = "socket-protect")]
+            let mut state = self.state.lock().await;
+            epoch.check()?;
+            if let Some((prefix, _)) = &self.prefix {
+                prefix.live()?;
+            }
+            state.network_epoch = epoch;
+            if state.quality.is_some() {
+                on_publish(&ctx, &conn);
+            }
+            close_guard.0 = None;
+            let registry = Arc::downgrade(&self.connections);
+            let id = conn.stable_id();
+            let monitor = Arc::new(spawn_quic_client_connection_monitor(
+                conn.clone(),
+                Arc::clone(&self.flow_control_profiles),
+                ipv6,
+                move || untrack(&registry, id),
+                state.quality.clone(),
+            ));
+            let ctx = Arc::new(TrackedState {
+                protocol: ctx,
+                monitor: Arc::clone(&monitor),
+                connections: Arc::downgrade(&self.connections),
+                _prefix_tasks: self.prefix.as_ref().and_then(|_| self.task_scope.owner()),
+            });
+            let previous = self
+                .connections
+                .lock()
+                .insert(id, (monitor, Arc::downgrade(&ctx)));
+            drop(previous);
+            // A peer close can finish the monitor before its entry is published.
+            if conn.close_reason().is_some() {
+                untrack(&ctx.connections, id);
+            }
+            state.socket = socket;
+            state.conn = Some(Arc::clone(&ctx));
+            Ok((conn, ctx))
+        })
+        .await
     }
 
     /// Drop the cached connection if it is `conn`, forcing the next

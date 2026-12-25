@@ -12,7 +12,7 @@ use super::{
 use crate::control::{ControlPlane, netstack::PacketDriver, packet_endpoint::PacketEndpoints};
 use crate::control::{
     dns_listener::PreparedDnsBind,
-    netstack::{DirectRelayFence, PacketRealm, capture_tun_realm},
+    netstack::{DirectRelayFence, PacketRealm, capture_tun_realm, congestion_control},
 };
 use anyhow::{Context as _, ensure};
 use honk_config::Config;
@@ -181,7 +181,9 @@ impl Worker {
                         if let Some(ack) = ready.take() { let _ = ack.send(()); }
                         more
                     };
-                    if more || poll_deadline(timer.as_mut(), self.driver.deadline(), cx).is_ready() {
+                    if more
+                        || poll_deadline(timer.as_mut(), self.driver.deadline(), now, cx).is_ready()
+                    {
                         Poll::Ready(None::<anyhow::Result<()>>)
                     } else { Poll::Pending }
                 })) => if let Err(error) = result {
@@ -227,8 +229,13 @@ pub(super) async fn run(
             .reserve(fixed)
             .context("TUN queue descriptors and task registrations exceed budget")?;
         let queues = QueueIo::prepare(count, &budget)?;
-        let (realm, owners) =
-            capture_tun_realm(u32::from(tun.mtu), count, STANDALONE_TX_CAPS, &budget)?;
+        let (realm, owners) = capture_tun_realm(
+            u32::from(tun.mtu),
+            count,
+            STANDALONE_TX_CAPS,
+            congestion_control(tun.tcp_congestion_control),
+            &budget,
+        )?;
         realm.install_admission_fence(Arc::clone(&admission))?;
         Ok((memory, queues, realm, owners))
     })();

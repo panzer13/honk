@@ -841,13 +841,13 @@ async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
                 .unwrap()
                 .bitmap
                 .unwrap();
-            assert_ne!(bitmap.bitmap[0], 0);
+            assert_ne!(bitmap.words()[0], 0);
             assert!(
                 controller
                     .routing_projection()
                     .project(&projection)
                     .iter()
-                    .any(|&(key, value)| key == ip && value == bitmap)
+                    .any(|(key, value)| *key == ip && *value == bitmap)
             );
         }
         provider.begin_pause();
@@ -903,7 +903,8 @@ async fn bound_dns_facts_survive_host_pause_and_rebind() {
         16,
     ));
     let budget = honk_netstack::MemoryBudget::new(8 << 20);
-    let (_port, owner) = auxiliary_scope(1500, &budget).unwrap();
+    let (_port, owner) =
+        auxiliary_scope(1500, honk_netstack::CongestionControl::Cubic, &budget).unwrap();
     let bound = BoundDnsListener::bind(
         &DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
         None,

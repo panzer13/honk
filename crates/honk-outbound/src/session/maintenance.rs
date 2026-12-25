@@ -19,14 +19,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             if self.state() != PoolState::Running {
                 return 0;
             }
-            let min_live = pool
-                .base_min_idle
-                .max(if pool.warm_retained { 1 } else { 0 });
-            let mut remaining = pool
-                .sessions
-                .iter()
-                .filter(|session| session.state() == SessionState::Active)
-                .count();
+            let min_live = pool.min_idle();
+            let mut remaining = pool.active_sessions();
             let mut to_close = Vec::new();
             let mut capacity_changed = false;
             pool.sessions.retain(|session| {
@@ -106,7 +100,9 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         for session in to_close {
             session.close();
         }
-        if !retained {
+        if retained {
+            self.work_notify.notify_one();
+        } else {
             self.capacity_notify.notify_waiters();
         }
     }
@@ -138,6 +134,38 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // fleet of same-age sessions never reconnects in lockstep).
         let mut drain_at: HashMap<usize, Instant> = HashMap::new();
         loop {
+            let mut parked = false;
+            loop {
+                // Pin and enable strictly before locking `self.pool` so inserts or
+                // floor raises between the check and parking are never lost.
+                let wake = self.work_notify.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                let has_work = {
+                    let pool = self.pool.lock();
+                    if self.state() != PoolState::Running {
+                        return;
+                    }
+                    let min_idle = pool.min_idle();
+                    if pool.sessions.is_empty() {
+                        idle_since.clear();
+                        drain_at.clear();
+                    }
+                    !pool.sessions.is_empty() || min_idle != 0
+                };
+                if has_work {
+                    break;
+                }
+                parked = true;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => return,
+                    _ = wake => {}
+                }
+            }
+            if parked {
+                interval.reset();
+            }
             tokio::select! {
                 biased;
                 // Pool shutdown: exit, no further prewarm/reap.
@@ -156,13 +184,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 let mut to_close = Vec::new();
                 idle_since.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
                 drain_at.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
-                let min_idle = pool
-                    .base_min_idle
-                    .max(if pool.warm_retained { 1 } else { 0 });
-                let mut remaining_active = live
-                    .iter()
-                    .filter(|session| session.state() == SessionState::Active)
-                    .count();
+                let min_idle = pool.min_idle();
+                let mut remaining_active = pool.active_sessions();
                 let initial_active = remaining_active;
                 for s in live {
                     let ptr = Arc::as_ptr(s) as usize;
@@ -211,21 +234,14 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             }
             // Prewarm to the explicit or runtime-pinned floor while the pool
             // remains live.
-            let (current, min_idle) = {
+            let below_floor = {
                 let pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     return;
                 }
-                (
-                    pool.sessions
-                        .iter()
-                        .filter(|session| session.state() == SessionState::Active)
-                        .count(),
-                    pool.base_min_idle
-                        .max(if pool.warm_retained { 1 } else { 0 }),
-                )
+                pool.active_sessions() < pool.min_idle()
             };
-            if current < min_idle {
+            if below_floor {
                 let admission = self
                     .dial_admission()
                     .unwrap_or_else(crate::runtime::capture_dial_admission);
@@ -284,16 +300,24 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             return;
         }
         self.bind_current_dial_admission_if_unbound();
-        {
+        let spawn = {
             let mut pool = self.pool.lock();
             if self.state() != PoolState::Running {
                 return;
             }
             pool.base_min_idle = min_idle;
             if pool.janitor_running {
-                return;
+                false
+            } else {
+                pool.janitor_running = true;
+                true
             }
-            pool.janitor_running = true;
+        };
+        if !spawn {
+            if min_idle != 0 {
+                self.work_notify.notify_one();
+            }
+            return;
         }
         let pool = Arc::clone(self);
         let shutdown_rx = self.shutdown_tx.subscribe();
@@ -329,6 +353,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // terminal state under the registration lock before publication.
         let (sessions, provisional) = {
             let mut pool = self.pool.lock();
+            pool.initial_reservation = false;
             pool.dial_done = None;
             let sessions = pool.sessions.clone();
             let provisional = pool
@@ -338,6 +363,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 .collect::<Vec<_>>();
             (sessions, provisional)
         };
+        self.capacity_notify.notify_waiters();
         for session in provisional {
             session.close();
         }
@@ -426,6 +452,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // registration checks close late dial results safely.
         let sessions: Vec<Arc<S>> = {
             let mut pool = self.pool.lock();
+            pool.initial_reservation = false;
             pool.dial_done = None;
             let mut sessions = std::mem::take(&mut pool.sessions);
             sessions.extend(pool.provisional.drain().filter_map(|(_, session)| session));

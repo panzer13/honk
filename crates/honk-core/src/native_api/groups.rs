@@ -151,11 +151,16 @@ enum MemberKey {
 #[derive(Debug)]
 pub(super) struct StaticMembers<'a> {
     pub(super) filters: Vec<StaticGroupMember<'a>>,
-    expected: HashSet<MemberKey>,
+    pub(super) expected: MemberExpectation,
+}
+
+#[derive(Debug)]
+pub(super) struct MemberExpectation {
+    keys: HashSet<MemberKey>,
     default: Option<(MemberKey, String)>,
 }
 
-impl StaticMembers<'_> {
+impl MemberExpectation {
     pub(super) fn check(&self, candidate: &Config, name: &str) -> Result<(), ApiError> {
         let groups = honk_outbound::group::GroupManager::effective_groups(&candidate.groups);
         let group = groups.get(name).ok_or_else(member_error)?;
@@ -166,7 +171,7 @@ impl StaticMembers<'_> {
             .map(MemberKey::Node)
             .chain(group.groups.iter().cloned().map(MemberKey::Group))
             .collect::<HashSet<_>>();
-        if actual != self.expected {
+        if actual != self.keys {
             return Err(member_error());
         }
         // GET resolves a named default against nodes first in group order, then child groups.
@@ -415,33 +420,37 @@ impl GroupPatch {
     pub(super) fn validate_shape(&self) -> Result<(), ApiError> {
         self.operations.as_ref().map(|_| ()).map_err(Clone::clone)
     }
+}
 
-    fn static_members(
-        &self,
+impl<'a> StaticMembers<'a> {
+    fn resolve(
+        active: &'a Config,
+        identity: &'a CatalogIdentity,
+        group_name: &str,
         ids: &[Value],
         default: Option<&str>,
-    ) -> Result<StaticMembers<'_>, ApiError> {
-        let nodes: HashMap<_, _> = self.active.nodes.iter().map(|n| (n.id, n)).collect();
+    ) -> Result<Self, ApiError> {
+        let nodes: HashMap<_, _> = active.nodes.iter().map(|n| (n.id, n)).collect();
         let mut counts = HashMap::new();
-        for node in &self.active.nodes {
+        for node in &active.nodes {
             *counts.entry(node.name.as_str()).or_insert(0usize) += 1;
         }
-        let groups: HashMap<_, _> = self
-            .identity
+        let groups: HashMap<_, _> = identity
             .groups
             .iter()
             .map(|(name, id)| (id.as_str(), name))
             .collect();
-        let tags: HashMap<_, _> = self
-            .active
+        let tags: HashMap<_, _> = active
             .subscriptions
             .iter()
             .map(|s| (s.id, &s.name))
             .collect();
         let mut members = StaticMembers {
             filters: Vec::with_capacity(ids.len()),
-            expected: HashSet::with_capacity(ids.len()),
-            default: None,
+            expected: MemberExpectation {
+                keys: HashSet::with_capacity(ids.len()),
+                default: None,
+            },
         };
         for value in ids {
             let id = value.as_str().ok_or_else(member_error)?;
@@ -461,7 +470,7 @@ impl GroupPatch {
                     };
                     (MemberKey::Node(uuid), name, filter)
                 }
-                (None, Some(&name)) if name != &self.name => (
+                (None, Some(&name)) if name != group_name => (
                     MemberKey::Group(name.clone()),
                     name,
                     StaticGroupMember::Group(name),
@@ -469,19 +478,38 @@ impl GroupPatch {
                 _ => return Err(member_error()),
             };
             if default == Some(id) {
-                members.default = Some((key.clone(), name.clone()));
+                members.expected.default = Some((key.clone(), name.clone()));
             }
-            if !members.expected.insert(key) {
+            if !members.expected.keys.insert(key) {
                 return Err(member_error());
             }
             members.filters.push(filter);
         }
-        if default.is_some() && members.default.is_none() {
+        if default.is_some() && members.expected.default.is_none() {
             return Err(unsupported_value(PatchField::Default));
         }
         Ok(members)
     }
+}
 
+fn value_contains_secret(value: &Value, secrets: &super::secrets::ListenerSecrets) -> bool {
+    match value {
+        Value::String(text) => secrets.contains(text),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_contains_secret(item, secrets)),
+        Value::Object(map) => map
+            .values()
+            .any(|item| value_contains_secret(item, secrets)),
+        _ => false,
+    }
+}
+
+fn secret_refusal() -> ApiError {
+    config::denied().with_reason(super::types::WriteRefusal::ListenerSecretInContent)
+}
+
+impl GroupPatch {
     fn resolve_default_member(&self, value: &Value) -> Result<String, ApiError> {
         let id = value.as_str().ok_or_else(invalid)?;
         let (_, name) = self
@@ -510,7 +538,10 @@ impl GroupPatch {
         Ok(name.clone())
     }
 
-    pub(super) fn changes(&self) -> Result<GroupChanges<'_>, ApiError> {
+    pub(super) fn changes(
+        &self,
+        secrets: &super::secrets::ListenerSecrets,
+    ) -> Result<GroupChanges<'_>, ApiError> {
         let policy = serde_json::to_value(self.group.policy).map_err(|_| invalid())?;
         let default = self
             .group
@@ -558,12 +589,24 @@ impl GroupPatch {
             let path = *path;
             materialize |= path == PatchField::Members && !matches!(op, PatchOp::Test(_));
             match op {
-                PatchOp::Add(value) | PatchOp::Replace(value) | PatchOp::Test(value) => {
-                    let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
+                PatchOp::Add(raw) | PatchOp::Replace(raw) | PatchOp::Test(raw) => {
+                    let value = normalized(path, raw).ok_or_else(|| rejected(op, path))?;
                     if !matches!(op, PatchOp::Add(_)) && values[path.index()].is_none() {
                         return Err(invalid());
                     }
+                    if (matches!(op, PatchOp::Test(_)) || path != PatchField::Name)
+                        && (value_contains_secret(raw, secrets)
+                            || value_contains_secret(&value, secrets))
+                    {
+                        return Err(secret_refusal());
+                    }
                     if matches!(op, PatchOp::Test(_)) {
+                        if values[path.index()]
+                            .as_ref()
+                            .is_some_and(|current| value_contains_secret(current, secrets))
+                        {
+                            return Err(secret_refusal());
+                        }
                         if values[path.index()].as_ref() != Some(&value) {
                             return Err(ApiError::new(
                                 StatusCode::CONFLICT,
@@ -593,6 +636,9 @@ impl GroupPatch {
                         return Err(unsupported_value(from));
                     }
                     let value = values[from.index()].as_ref().ok_or_else(invalid)?;
+                    if from != path && value_contains_secret(value, secrets) {
+                        return Err(secret_refusal());
+                    }
                     let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
                     if matches!(op, PatchOp::Move(_)) {
                         values[from.index()] = None;
@@ -629,17 +675,18 @@ impl GroupPatch {
             Some(final_name.to_owned())
         };
         let members = if materialize {
-            Some(
-                self.static_members(
-                    values[PatchField::Members.index()]
-                        .as_ref()
-                        .and_then(Value::as_array)
-                        .ok_or_else(member_error)?,
-                    values[PatchField::Default.index()]
-                        .as_ref()
-                        .and_then(Value::as_str),
-                )?,
-            )
+            Some(StaticMembers::resolve(
+                &self.active,
+                &self.identity,
+                &self.name,
+                values[PatchField::Members.index()]
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .ok_or_else(member_error)?,
+                values[PatchField::Default.index()]
+                    .as_ref()
+                    .and_then(Value::as_str),
+            )?)
         } else {
             None
         };
@@ -659,7 +706,11 @@ impl GroupPatch {
                         .map(|kind| Some(kind.to_owned()))
                         .ok_or_else(invalid),
                     Some(value) if patch_field == PatchField::Default => match &members {
-                        Some(members) => Ok(members.default.as_ref().map(|(_, name)| name.clone())),
+                        Some(members) => Ok(members
+                            .expected
+                            .default
+                            .as_ref()
+                            .map(|(_, name)| name.clone())),
                         None => self.resolve_default_member(value).map(Some),
                     },
                     Some(value) => Ok(Some(
@@ -672,11 +723,131 @@ impl GroupPatch {
                 Some(mapped.map(|value| (source_field, value)))
             })
             .collect::<Result<Vec<_>, ApiError>>()?;
+        if fields
+            .iter()
+            .any(|(_, value)| value.as_deref().is_some_and(|v| secrets.contains(v)))
+            || members.as_ref().is_some_and(|members| {
+                members.filters.iter().any(|member| match member {
+                    StaticGroupMember::Node(name)
+                    | StaticGroupMember::Inline(name)
+                    | StaticGroupMember::Group(name) => secrets.contains(name),
+                    StaticGroupMember::Subscription { tag, name } => {
+                        secrets.contains(tag) || secrets.contains(name)
+                    }
+                })
+            })
+        {
+            return Err(secret_refusal());
+        }
         Ok(GroupChanges {
             fields,
             rename,
             members,
         })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GroupCreate {
+    pub(super) name: String,
+    policy: Value,
+    member_ids: Vec<String>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    exit: Option<String>,
+    default_member_id: Option<String>,
+    final_outbound: Option<String>,
+    tolerance: Option<Value>,
+    idle_timeout: Option<Value>,
+    interrupt_connections: Option<bool>,
+    check_url: Option<String>,
+}
+
+impl GroupCreate {
+    pub(super) fn contains_secret(&self, secrets: &super::secrets::ListenerSecrets) -> bool {
+        [
+            Some(self.name.as_str()),
+            self.exit.as_deref(),
+            self.final_outbound.as_deref(),
+            self.check_url.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| secrets.contains(value))
+            || value_contains_secret(&self.policy, secrets)
+    }
+
+    pub(super) fn append(
+        self,
+        main: &honk_config::parser::SourceSnapshot,
+        active: &Config,
+        identity: &CatalogIdentity,
+    ) -> Result<(String, String, MemberExpectation), ApiError> {
+        if self.name.trim().is_empty()
+            || self.name.chars().any(char::is_control)
+            || matches!(self.name.as_str(), "direct" | "block")
+        {
+            return Err(invalid());
+        }
+        if active.groups.iter().any(|group| group.name == self.name)
+            || active.nodes.iter().any(|node| node.name == self.name)
+        {
+            return Err(super::management::conflict());
+        }
+        let ids = Value::from(self.member_ids);
+        let ids = normalized(PatchField::Members, &ids).ok_or_else(invalid)?;
+        let members = StaticMembers::resolve(
+            active,
+            identity,
+            &self.name,
+            ids.as_array().expect("normalized member list"),
+            self.default_member_id.as_deref(),
+        )?;
+        let policy = normalized(PatchField::Policy, &self.policy)
+            .ok_or_else(|| unsupported_value(PatchField::Policy))?;
+        let policy = policy["kind"].as_str().expect("normalized policy");
+        if self.tolerance.is_some() && policy != "urltest" {
+            return Err(tolerance_not_urltest());
+        }
+        let mut fields = vec![(GroupField::Policy, policy.to_owned())];
+        if let Some((_, name)) = &members.expected.default {
+            fields.push((GroupField::Default, name.clone()));
+        }
+        for (field, value) in [
+            (PatchField::Final, self.final_outbound.map(Value::String)),
+            (PatchField::Exit, self.exit.map(Value::String)),
+            (PatchField::Tolerance, self.tolerance),
+            (PatchField::IdleTimeout, self.idle_timeout),
+            (
+                PatchField::Interrupt,
+                self.interrupt_connections.map(Value::Bool),
+            ),
+            (PatchField::CheckUrl, self.check_url.map(Value::String)),
+        ] {
+            if let Some(value) = value {
+                let value = normalized(field, &value).ok_or_else(|| unsupported_value(field))?;
+                fields.push((
+                    field.source_field().expect("group scalar"),
+                    match value {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    },
+                ));
+            }
+        }
+        let content = main
+            .append_group_source(&self.name, &fields, &members.filters)
+            .map_err(|error| {
+                if error.is_size_limit() {
+                    config::too_large()
+                } else {
+                    super::management::unsupported_value(
+                        "The main source cannot represent this group",
+                        json!({"resource":"/groups"}),
+                    )
+                }
+            })?;
+        Ok((content, self.name, members.expected))
     }
 }
 
@@ -905,8 +1076,13 @@ impl From<NetworkChoice> for honk_outbound::group::SelectorNetworks {
 
 #[cfg(test)]
 mod tests {
+    use super::super::secrets::ListenerSecrets;
     use super::*;
     use crate::observe::catalog::Catalog;
+
+    fn changes(patch: &GroupPatch) -> Result<GroupChanges<'_>, ApiError> {
+        patch.changes(&ListenerSecrets::empty())
+    }
 
     fn request(operations: Value) -> GroupPatch {
         let active = Arc::new(Config::default());
@@ -940,7 +1116,7 @@ mod tests {
             {"op":"add","path":"/config/default_member_id","value":"node"}
         ]));
         assert_eq!(
-            patch.changes().unwrap().fields,
+            changes(&patch).unwrap().fields,
             vec![
                 (GroupField::Default, Some("A".into())),
                 (GroupField::IdleTimeout, None)
@@ -957,7 +1133,7 @@ mod tests {
                 33
             ]),
         ] {
-            assert!(request(operations).changes().is_err());
+            assert!(changes(&request(operations)).is_err());
         }
     }
 
@@ -970,7 +1146,7 @@ mod tests {
             {"op":"replace","path":"/config/tolerance","value":60,"x":null}
         ]));
         assert_eq!(
-            patch.changes().unwrap().fields,
+            changes(&patch).unwrap().fields,
             vec![
                 (GroupField::Final, None),
                 (GroupField::Tolerance, Some("60".into())),
@@ -982,7 +1158,7 @@ mod tests {
             json!([{"op":"copy","path":"/config/idle_timeout","value":1}]),
         ] {
             assert_eq!(
-                request(operations).changes().unwrap_err().status,
+                changes(&request(operations)).unwrap_err().status,
                 StatusCode::BAD_REQUEST
             );
         }
@@ -1062,7 +1238,7 @@ mod tests {
                 json!({"field":"default_member_id"}),
             ),
         ] {
-            let error = serde_json::to_value(patch.changes().unwrap_err()).unwrap();
+            let error = serde_json::to_value(changes(&patch).unwrap_err()).unwrap();
             assert_eq!(error["error"]["code"], "unsupported_value");
             assert_eq!(error["error"]["message"], message);
             assert_eq!(error["error"]["details"], details);
@@ -1073,9 +1249,10 @@ mod tests {
     #[test]
     fn check_url_patch_accepts_safe_http_urls_and_null() {
         let change = |value: Value| {
-            request(json!([{"op":"replace","path":"/config/check_url","value":value}]))
-                .changes()
-                .map(|c| c.fields)
+            changes(&request(
+                json!([{"op":"replace","path":"/config/check_url","value":value}]),
+            ))
+            .map(|c| c.fields)
         };
         for (url, written) in [
             ("https://www.gstatic.com/generate_204", None),
@@ -1124,13 +1301,13 @@ mod tests {
         ]));
         patch.group.check_url = Some("example.test".into());
         assert_eq!(
-            patch.changes().unwrap().fields,
+            changes(&patch).unwrap().fields,
             vec![(GroupField::CheckUrl, None)]
         );
         patch.operations = operation_list(
             json!([{"op":"replace","path":"/config/check_url","value":"http://example.test/"}]),
         );
-        assert!(patch.changes().unwrap().fields.is_empty());
+        assert!(changes(&patch).unwrap().fields.is_empty());
     }
 
     #[test]
@@ -1138,7 +1315,7 @@ mod tests {
         let score = |operations: Value| {
             let mut patch = request(operations);
             patch.group.policy = honk_config::group::GroupPolicy::Score;
-            patch.changes().map(|c| c.fields)
+            changes(&patch).map(|c| c.fields)
         };
         let to_score =
             json!({"op":"replace","path":"/policy","value":{"kind":"score","native":"score"}});
@@ -1154,10 +1331,11 @@ mod tests {
             vec![(GroupField::Tolerance, None)]
         );
         assert_eq!(
-            request(json!([to_score, {"op":"remove","path":"/config/tolerance"}]))
-                .changes()
-                .unwrap()
-                .fields,
+            changes(&request(
+                json!([to_score, {"op":"remove","path":"/config/tolerance"}])
+            ))
+            .unwrap()
+            .fields,
             vec![
                 (GroupField::Policy, Some("score".into())),
                 (GroupField::Tolerance, None)
@@ -1174,9 +1352,10 @@ mod tests {
         for patch in [
             score(json!([{"op":"replace","path":"/config/tolerance","value":100}])),
             score(json!([{"op":"add","path":"/config/tolerance","value":0}])),
-            request(json!([to_score, {"op":"replace","path":"/config/tolerance","value":100}]))
-                .changes()
-                .map(|c| c.fields),
+            changes(&request(
+                json!([to_score, {"op":"replace","path":"/config/tolerance","value":100}]),
+            ))
+            .map(|c| c.fields),
         ] {
             assert!(patch.is_err());
         }

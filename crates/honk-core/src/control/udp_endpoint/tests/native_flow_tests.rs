@@ -69,7 +69,7 @@ async fn unfunded_terminal_preserves_udp_payload_and_marks_only_its_flow() {
     let budget = MemoryBudget::new(4 << 20);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(SystemUdpReplySocketFactory),
             budget.clone(),
         )
@@ -136,7 +136,7 @@ async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
     let budget = MemoryBudget::new(4 << 20);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(SystemUdpReplySocketFactory),
             Arc::clone(&budget),
         )
@@ -409,7 +409,12 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
 async fn auxiliary_pause_before_udp_ready_commit_preserves_retirement_reason() {
     let api = NativeFlowApi::new().await;
     let budget = honk_netstack::MemoryBudget::new(4 << 20);
-    let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+    let (scope, owner) = crate::control::netstack::auxiliary_scope(
+        1500,
+        honk_netstack::CongestionControl::Cubic,
+        &budget,
+    )
+    .unwrap();
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1500, || true).unwrap();
     let pool = Arc::new(UdpEndpointPool::with_capacity_limit(1));

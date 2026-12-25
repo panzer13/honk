@@ -336,6 +336,14 @@ impl AnyTlsPool {
         }
     }
 
+    pub(crate) fn private(&self) -> anyhow::Result<Self> {
+        Ok(Self {
+            sessions: self.sessions.private()?,
+            padding: Arc::default(),
+            inbound_payload_budget: self.inbound_payload_budget.clone(),
+        })
+    }
+
     fn padding_state(&self) -> Arc<PaddingState> {
         Arc::clone(&self.padding)
     }
@@ -1512,7 +1520,7 @@ async fn connect_transport(
 ) -> anyhow::Result<(BoxedReader, BoxedWriter, Vec<u8>)> {
     let password = node.anytls().unwrap().password.as_deref().unwrap_or("");
     let auth = authentication_payload(password, padding);
-    let tcp = crate::util::connect_outbound(addr, connect_timeout).await?;
+    let tcp = crate::util::connect_proxy(addr, connect_timeout).await?;
     let tcp = crate::transport_quality::tcp::ObservedTcp::new(tcp);
     debug!("AnyTLS: TCP connected to {}", addr);
 

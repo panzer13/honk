@@ -198,6 +198,28 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            "/api/v1/x-honk/dns/upstreams",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(dns::upstreams::get(&state, &uri, &id).await, id)
+                    },
+                ),
+                &["GET"],
+            ),
+        )
+        .route(
+            "/api/v1/x-honk/dns/stats",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(super::dns::stats(&state, &uri, &id), id)
+                    },
+                ),
+                &["GET"],
+            ),
+        )
+        .route(
             "/api/v1/x-honk/runtime/usage",
             resource(
                 get(
@@ -327,6 +349,29 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            super::nodes_preview::PATH,
+            resource(
+                post(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        let result = async {
+                            parse_query(request.uri(), &[], &id)?;
+                            let secrets = {
+                                let current = state.published.load();
+                                state
+                                    .observation
+                                    .configuration
+                                    .secrets_with(&current.config)
+                            };
+                            super::nodes_preview::serve(request, &secrets).await
+                        }
+                        .await;
+                        respond(result, id)
+                    },
+                ),
+                &["POST"],
+            ),
+        )
+        .route(
             "/api/v1/x-honk/nodes/{node_id}/share-link",
             resource(
                 get(
@@ -449,8 +494,22 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                     |State(state): App, Extension(id): Id, uri: Uri| async move {
                         respond(catalog::groups(&state, &uri, &id).await, id)
                     },
+                )
+                .post(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(
+                            management::mutate(
+                                &state,
+                                management::Action::CreateGroup,
+                                request,
+                                &id,
+                            )
+                            .await,
+                            id,
+                        )
+                    },
                 ),
-                &["GET"],
+                &["GET", "POST"],
             ),
         )
         .route(
@@ -463,8 +522,16 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                             id,
                         )
                     },
+                )
+                .delete(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        let action = management::Action::DeleteGroup(
+                            path_id(request.uri().path()).to_owned(),
+                        );
+                        respond(management::mutate(&state, action, request, &id).await, id)
+                    },
                 ),
-                &["GET"],
+                &["GET", "DELETE"],
             ),
         )
         .route(
@@ -506,6 +573,17 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                     },
                 ),
                 &["PUT", "DELETE"],
+            ),
+        )
+        .route(
+            super::exit_ip::PATH,
+            resource(
+                post(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(super::exit_ip::serve(state, request, &id).await, id)
+                    },
+                ),
+                &["POST"],
             ),
         )
         .route(

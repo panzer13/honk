@@ -2,6 +2,8 @@
 
 `node { ... }` 從分享連結宣告可撥號的出站，並為每個節點分配穩定的執行時身分。
 
+如果只是撰寫分享連結或鏈式節點，而非結構化 JSON/YAML/TOML 輸入，可直接跳至[分享連結 scheme](#分享連結-scheme)、[VLESS](#vless)（[REALITY 與 Vision](#reality-與-vision)）、[WireGuard](#wireguard) 或[鏈式節點](#鏈式節點)；下文[欄位](#欄位)一節列出的是完整的內部 Node 模型。
+
 ## 範例
 
 ```dae
@@ -26,7 +28,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `protocol` | enum | `ss` | 從分享連結協定方案派生；鏈式節點為 `chain`。 |
 | `address` | string | `""` | 從連結解析的 `host:port`；它不補充缺失的埠。 |
 | `host` | string | `""` | 明確伺服器端主機；否則 `Node::host()` 從 `address` 派生。 |
-| `port` | u16 | `0` | 伺服器端埠；URL 形連結省略埠時使用 `443`，v2rayN VMess 酬載則必須帶有效埠。 |
+| `port` | u16 | `0` | 伺服器端埠；WireGuard 連結必須明確提供非零埠，其他 URL 形連結省略埠時使用 `443`，v2rayN VMess 酬載則必須帶有效埠。 |
 | `username` / `password` | string? | `null` | 協定憑據；扁平 VMess 和 VLESS 從 `password` 讀取使用者 UUID。 |
 | `encryption` | string? | `null` | SS/VMess 加密方式或 VLESS Encryption 用戶端字串；Shadowsocks 省略時在撥號階段回退到 `aes-128-gcm`。見 [Encryption](#encryption)。 |
 | `packet_encoding` | `VlessUdpEncoding` | VLESS 為 `auto` | VLESS 回退編碼：`auto`、`native`、`xudp` 或 `uot-v2`；標準 URI 的 `packetEncoding=none` 對映為 `native`。 |
@@ -51,7 +53,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `grpc_service` | string? | `null` | gRPC `serviceName` 或 `service_name`。 |
 | `xhttp` | object? | 省略 | 扁平結構化輸入與輸出中的標準 XHTTP 參數。見 [`xhttp`](#xhttp)。 |
 | `hy2_auth` / `hy2_obfs` | string? | `null` | Hysteria2 認證與 salamander 密碼。 |
-| `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal 傳送端與接收端頻寬提示。 |
+| `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | [Hysteria2 頻寬提示](#hysteria2)。 |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` 埠清單與 `mhop` 跳躍秒數。見 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC 接收視窗。見 [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window)。 |
 | `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 相容別名，對應 `quic_disable_mtu_discovery`。 |
@@ -74,6 +76,7 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `wg_keepalive` | u16? | null | Persistent keepalive 秒數；`0` 關閉 |
 | `wg_reserved` | byte[3]? | null | WARP 用戶端識別碼；驅動程式將它保留在封包標頭第 1–3 位元組；全零視同省略 |
 | `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/來源前綴；派生身分前遮罩主機位元、排序並去重；明確空清單會遭拒 |
+| `wg_tcp_congestion_control` | string? | `cubic`（省略） | 隧道內 TCP 壅塞控制：`cubic`（預設，序列化時省略）或 `bbr`（BBRv3，不含 ECN）。僅 WireGuard 支援；其他協定會發出警告並剝離。不參與節點身分派生；熱重新載入變更此欄位會取代使用中隧道，不計為節點失敗。 |
 | `mark` | u32? | `null` | 結構化模型中的出站 `SO_MARK`；不是 dae 分享連結查詢參數。 |
 | `tags` | string[] | `[]` | 分類後設資料；不是 dae 分享連結查詢參數。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 匯入與執行時歸屬後設資料。 |
@@ -149,7 +152,18 @@ node {
 
 ### `quic_mtu`
 
-省略 `mtu` 時，直連 QUIC socket 的傳送初值為 1252 位元組，接收通告上限為 65527 位元組（使用 Hysteria2 Salamander 混淆時為 65519）。明確設定 `mtu`（1200–65527）會同時限制傳送初值與接收通告；Salamander 為 8 位元組的鹽值保留空間，兩者均不超過 65519。扁平結構化 `quic_mtu` 接受任意 `u16`，但只有直連 socket 會在建立連線時限制到該範圍（Salamander 不超過 65519）。路徑 MTU 探索可能限制實際傳送大小。透過資料包載體時，收送均採用原始設定預算（省略時為 1252）與載體上限的較小值，再扣除過濾器額外用量；結果低於 1200 位元組時直接拒絕，不會提高到下限。
+`mtu` 同時設定 QUIC 的初始傳送上限和向對端通告的接收上限，單位為位元組。分享連結的值範圍為 1200–65527。預設值取決於 QUIC 的連線方式。
+
+| QUIC 連線方式 | 初始傳送上限 | 通告的接收上限 |
+| --- | ---: | ---: |
+| 直接連線 | 1252 | 65527 |
+| Hysteria2 直接連線（啟用 Salamander） | 1252 | 65519 |
+| 透過前一跳的 UDP 關聯 | 1252 | 65527 |
+| 其他資料報載體 | 1252 | 1252 |
+
+扁平設定中的 `quic_mtu` 接受任意 `u16` 值。直接連線時，honk 將該值限制在 1200–65527 範圍內。啟用 Salamander 會為鹽值預留 8 位元組，收送上限最高可設為 65519 位元組。路徑 MTU 探索可能進一步限制實際傳送大小。
+
+使用資料報載體時，honk 分別計算收送上限。每個方向先取設定值（省略時用預設值）與載體容量的較小值，再扣除過濾器的額外用量。建立 QUIC 連線需要兩個方向各保留至少 1200 位元組。
 
 `quic_disable_mtu_discovery` 只控制探測，不改變接收上限或 GSO 啟用條件。
 Hysteria2 的新舊扁平欄位必須一致。為真時輸出兩個欄位；為假時省略新欄位，舊欄位在 JSON/YAML 中保留 `null`，在 TOML 中省略。
@@ -303,7 +317,7 @@ XHTTP 身分還包含有效的 TLS/明文安全設定，以及全部已接受的
 
 WebSocket 的非空標準 header map 也參與身分派生。header 名稱大小寫、插入順序與等值別名不改變身分，值不同則改變身分；省略或空 map 保留原有身分。
 
-WireGuard 身分包含規範化後的端點 host/port、解碼後的私鑰/公鑰/預共享金鑰、本機隧道主機位址、reserved 位元組、已遮罩/排序/去重的 allowed IPs，以及有效的 UDP 權限。數字端點寫法與 DNS ASCII 大小寫會規範化；本機隧道位址的 `/長度` 後綴會被捨棄，不遮罩主機位，因此不改變身分。全零 PSK 或 reserved 視同省略。MTU 和 persistent keepalive 只調校同一個已認證 peer，不選擇另一條撥號路徑，因此不參與身分；顯示名稱、tags、mark 與來源中繼資料同樣不參與。其他協定既有的身分規則不變。
+WireGuard 身分包含規範化後的端點 host/port、解碼後的私鑰/公鑰/預共享金鑰、本機隧道主機位址、reserved 位元組、已遮罩/排序/去重的 allowed IPs，以及有效的 UDP 權限。數字端點寫法與 DNS ASCII 大小寫會規範化；本機隧道位址的 `/長度` 後綴會被捨棄，不遮罩主機位，因此不改變身分。全零 PSK 或 reserved 視同省略。MTU、persistent keepalive 與 `wg_tcp_congestion_control` 只調校同一個已認證 peer，不選擇另一條撥號路徑，因此不參與身分；顯示名稱、tags、mark 與來源中繼資料同樣不參與。其他協定既有的身分規則不變。
 
 拼接前，每個原始憑據欄位、撥號形態欄位和有效的 `host` 值都會將 `\` 轉義為 `\\`，將 `|` 轉義為 `\|`。拼接後的指紋不再轉義。通過 `Config::validate` 的節點，不同身分欄位必然產生不同的 hash 輸入。完整設定驗證拒絕的節點不受此保證，即使 `Node::from_share_link` 能為其派生 ID。
 
@@ -335,10 +349,10 @@ Auto、native、XUDP、Mux.Cool 與關閉 UDP 的節點 ID 不變。直接選擇
 | `vless` | — | 是 | 可設定* | 原生 UDP、UoT v2、H2MUX、XUDP、Mux.Cool、Encryption、REALITY 與 Vision；handler 需要 `rprx` |
 | `socks5` | — | 是 | 是 | CONNECT 與 UDP ASSOCIATE |
 | `hysteria2` | — | 是 | 是 | QUIC/H3、salamander、brutal/BBR 與埠跳躍 |
-| `wireguard` | `wg` | 是 | 是* | 單 peer IPv4/IPv6 使用者空間隧道；目標依位址撥號，且必須落在 peer 的 allowed IPs 內 |
 | `tuic` | — | 是 | 是 | QUIC 上的 TUIC v5 |
 | `juicity` | — | 是 | 是 | QUIC 上的 Juicity |
 | `anytls` | — | 是 | 是* | 多路複用 TLS session 與 UoT v2 |
+| `wireguard` | `wg` | 是 | 是* | 單 peer IPv4/IPv6 使用者空間隧道；目標依位址撥號，且必須落在 peer 的 allowed IPs 內 |
 | `direct` | — | 是 | 是 | 保留的內建直連出站；沒有分享連結協定方案 |
 | `block` | — | 否 | 否 | 保留的內建拒絕出站；沒有分享連結協定方案 |
 | `chain` | — | 是 | 需要符合條件的前序跳點與出口 | 依序經過兩至四個節點撥號。見[鏈式節點](#鏈式節點)。 |
@@ -351,7 +365,7 @@ Auto、native、XUDP、Mux.Cool 與關閉 UDP 的節點 ID 不變。直接選擇
 | Trojan | 每個用戶端源使用一條 associate 流承載全部目的地，傳回每個回覆的真實源位址。配合伺服器端可獲得 EIM/EIF 行為。各目的地共享隊頭阻塞，且流故障會影響全部目的地。 |
 | VMess UoT v2 | 帶有目的位址的資料報透過 VMess TCP 串流傳送。與 sing-box 1.12.4 入站的迴路測試涵蓋單跳 VMess 和 SOCKS5 → VMess 鏈。 |
 
-WireGuard 使用相同的 `network` 封包權限：省略、`udp` 或 `tcp,udp` 允許 UDP，`tcp` 關閉 UDP；這不會禁止 TCP。隧道內是三層網路：TCP/UDP 目標依數字位址連線（目標網域只是中繼資料，不會在遠端解析），並且必須落在 `wg_allowed_ips` 內，否則該流遭拒，且不傳送任何封包——TCP 視為目標失敗，UDP 視為 policy 拒絕。目標所屬的 IP 族若沒有設定隧道位址，向該目標發起 TCP 撥號或建立 UDP 關聯也會在交握開始前遭拒，並視為目標失敗。peer 從 `wg_allowed_ips` 之外送來的資料報會被丟棄。隧道內的 RST 或 ICMP 不可達是目標的拒絕；交握未完成，或工作階段過期、隧道在流使用期間遺失，則是節點失敗。認證失敗的資料報被靜默丟棄，不計入節點。每個控制面有一個隧道註冊表，由它的 reload generation 和 DNS fork 共用；沒有 runtime 的撥號使用另一個行程級註冊表。在同一註冊表內，隧道由金鑰對加上端點主機字串與連接埠識別。完整隧道設定（包括 MTU 與 keepalive）相符的 runtime 共享同一條使用中隧道，因為到同一 peer 的相同金鑰對的兩個工作階段會使彼此的交握失效。金鑰對與端點相同但設定不同的節點會替換使用中隧道，並以 runtime 已關閉錯誤關閉其上的流（這不是節點失敗）；因此共享金鑰對與端點的節點必須在所有隧道設定上一致，否則會不斷互相替換。同一金鑰對用於不同端點（WARP 式清單）則是相互獨立的隧道。隧道鍵比較規範化後的主機字串，不解析位址：主機名稱與其解析出的 IP 位址，或同一伺服器的 IPv4 與 IPv6 字面值，是不同的端點，會建立各自獨立的隧道與工作階段。參見 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
+WireGuard 使用相同的 `network` 封包權限：省略、`udp` 或 `tcp,udp` 允許 UDP，`tcp` 關閉 UDP；這不會禁止 TCP。隧道內是三層網路：TCP/UDP 目標依數字位址連線（目標網域只是中繼資料，不會在遠端解析），並且必須落在 `wg_allowed_ips` 內，否則該流遭拒，且不傳送任何封包——TCP 視為目標失敗，UDP 視為 policy 拒絕。目標所屬的 IP 族若沒有設定隧道位址，向該目標發起 TCP 撥號或建立 UDP 關聯也會在交握開始前遭拒，並視為目標失敗。peer 從 `wg_allowed_ips` 之外送來的資料報會被丟棄。隧道內的 RST 或 ICMP 不可達是目標的拒絕；交握未完成，或工作階段過期、隧道在流使用期間遺失，則是節點失敗。認證失敗的資料報被靜默丟棄，不計入節點。每個控制面有一個隧道註冊表，由它的 reload generation 和 DNS fork 共用；沒有 runtime 的撥號使用另一個行程級註冊表。在同一註冊表內，隧道由金鑰對加上端點主機字串與連接埠識別。完整隧道設定（包括 MTU、keepalive 與 `wg_tcp_congestion_control`）相符的 runtime 共享同一條使用中隧道，因為到同一 peer 的相同金鑰對的兩個工作階段會使彼此的交握失效。金鑰對與端點相同但設定不同的節點會替換使用中隧道，並以 runtime 已關閉錯誤關閉其上的流（這不是節點失敗）；因此共享金鑰對與端點的節點必須在所有隧道設定上一致，否則會不斷互相替換。同一金鑰對用於不同端點（WARP 式清單）則是相互獨立的隧道。隧道鍵比較規範化後的主機字串，不解析位址：主機名稱與其解析出的 IP 位址，或同一伺服器的 IPv4 與 IPv6 字面值，是不同的端點，會建立各自獨立的隧道與工作階段。參見 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
 
 一個行程內所有隧道從同一份記憶體預算分配隧道內流的緩衝：有效記憶體（主機與 cgroup 限制中可讀取的較小值）的八分之一，限制在 64 MiB 到 4 GiB 之間（有效記憶體未知時 256 MiB）。每條已接納的 TCP 流預留約 33 KiB。僅按預算計算，64 MiB 下限（有效記憶體不超過 512 MiB）約容納 2,000 條並行內部流，256 MiB（2 GiB）約 8,000 條，1 GiB（8 GiB）約 32,000 條。流超出該保底的視窗也取自同一預算，所以少數高速下載會先於大量閒置流耗盡預算。單條隧道最多承載 4,096 條流，並在一個 CPU 核心上執行。每個註冊表分別按其固定開銷限制活動隧道數（每條 4 MiB，最多 128 條，上限由行程記憶體份額推導）：有效記憶體不超過 512 MiB 時 16 條，2 GiB 時 64 條，4 GiB 及以上 128 條。每個註冊表獨立計數並淘汰自己的隧道，因此同一行程中的多個註冊表各自都能達到該上限。達到上限時，未被使用的隧道會被回收以騰出位置；該註冊表中所有隧道都在使用時，新撥號以本地容量拒絕，這不是節點失敗。
 
@@ -451,7 +465,7 @@ VMess JSON 的 `net` 與 Shadowrocket 的傳輸參數只選擇串流傳輸方式
 
 VLESS 支援 TCP+REALITY+Vision、TCP+REALITY、TCP+WS、TCP+WS+TLS、TCP+gRPC 與下述 H2 XHTTP 設定方案。未加密 Vision 的 direct-copy 要求使用 TLS 1.3 或 REALITY 的裸 TCP，不能使用 WS/gRPC/XHTTP；加密 Vision 遵循下文的組合規則。
 
-Vision 新增上行填充並移除下行填充。上行 Direct 要求在第一個完整的應用資料記錄前已觀察到符合條件的 TLS 1.3 ServerHello；出現早期資料，或檢查預算耗盡時仍未決定，都會改用 End 結束填充並保留外層傳輸。兩個方向各自獨立切換。參見 [Vision 支援邊界](../design/outbound.md)。
+Vision 新增上行填充並移除下行填充。上行 Direct 要求在第一個完整的應用資料記錄前已觀察到符合條件的 TLS 1.3 ServerHello；出現早期資料，或檢查預算耗盡時仍未決定，都會改用 End 結束填充並保留外層傳輸。兩個方向各自獨立切換。參見 [Vision 支援邊界](../design/outbound.md#vision-與-vless-encryption)。
 
 #### H2 上的 XHTTP
 
@@ -605,7 +619,7 @@ Clash 匯入會比較 `servername`、`server-name` 和 `sni`；記錄格式還�
 | --- | --- |
 | userinfo secret | `hy2_auth`；保留完整 `user:password`，而不是只取 password |
 | `obfs=salamander&obfs-password=...` | 小寫 `salamander` 配合非空密碼設定 `hy2_obfs`。混淆名稱缺失或為空，或密碼缺失或為空時關閉混淆。未知混淆名稱使連結被拒絕。 |
-| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`；以 Mbps 為單位的整數，不帶單位。上傳值為正時啟用 Brutal，否則使用 BBR；下載值依 bytes/s 通告。 |
+| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`；填入整數，單位為 Mbps，不加後綴。上傳速率未設定、為零或伺服器傳回 `Hysteria-CC-RX: auto` 時繼續使用 BBR。否則 Brutal 以上傳速率為基準。只有正數回應值（位元組/秒，僅限 ASCII 數字，最大值為 `u64::MAX`）才限制該基準。請求以同名標頭按位元組/秒通告下載速率，未設定時傳送 `0`。 |
 | `mport` / `mhop` | `hy2_port_hopping` / `hy2_hop_interval`；見 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `pinSHA256` | `tls_pin_sha256`，替代 PKI/主機名稱驗證 |
 | `initStreamReceiveWindow` / `initConnReceiveWindow` | QUIC 接收視窗覆蓋值，單位為位元組 |
@@ -646,24 +660,6 @@ node {
 原始 Clash/Mihomo `proxies` 條目中的 TUIC `alpn` 缺失或為 null 時，會補為 `h3`。明確非空清單保留順序；明確空清單或空白字串繼續使用 honk 既有的 `tuic` 回退，並不表示不傳送 ALPN。該來源預設值不適用於原生分享連結、扁平節點、sing-box `outbounds` 或文字記錄格式。
 
 **升級注意：** 依賴此前 `tuic` 回退的匯入節點須明確設定 `alpn: [tuic]` 才能保留舊行為。協定專用 ALPN 不改變節點 UUID，但有效設定變化會為新請求重建執行時；已有流繼續遵循正常的 generation 退休機制。
-
-### WireGuard
-
-`wireguard://` 和 `wg://` 同時接受 v2rayN 的 userinfo 私鑰形式及 Hiddify 的 `pk` query 形式。所有金鑰欄位接受標準或 URL-safe base64，可帶或不帶填充，解碼後必須恰好 32 位元組；序列化統一為帶填充的標準 base64。請對 userinfo 和 query 中的金鑰做百分號編碼，尤其是 `/` 與 `+`；query 中未編碼的 `+` 也會保留為金鑰資料。錯誤和診斷不會回顯憑據。重複鍵與別名必須在類型規範化後相同。每個節點恰好一個 peer；多 peer 條目會遭拒，訂閱中的其他有效條目仍可保留。
-
-| 分享連結 query | 規範欄位 | 接受的別名 / 規則 |
-| --- | --- | --- |
-| userinfo 或 `privatekey` | `wg_private_key` | `private_key`、`private-key`、`privateKey`、`pk`；userinfo 與 query 必須一致 |
-| `publickey` | `wg_public_key` | `public_key`、`public-key`、`publicKey`、`peer_pk`、`peer_public_key` |
-| `presharedkey` | `wg_preshared_key` | `preshared_key`、`pre_shared_key`、`pre-shared-key`、`presharedKey`、`psk` |
-| `address` | `wg_addresses` | `local_address`、`local-address`；逗號分隔的主機 IP，可帶前綴；獨立 `selfIP` / `selfIPv6` 宣告必須一致 |
-| `mtu` | `wg_mtu` | 預設值及依位址族區分的範圍見上表；格式錯誤不會靜默回退預設值 |
-| `keepalive` | `wg_keepalive` | `keep-alive`、`persistent-keepalive`、`persistent_keepalive`、`persistent_keepalive_interval`；無號 16 位元整數秒數 |
-| `reserved` | `wg_reserved` | `client_id`、`client-id`；三個逗號分隔的十進位位元組，或解碼後恰好三個位元組的 base64 |
-| `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗號分隔 IP/CIDR，省略時預設兩個全路由前綴 |
-| `udp` | `network` | `1`/`true` 允許，`0`/`false` 關閉；若同時給出封包 `network` 則必須一致 |
-
-WireGuard query 別名忽略 ASCII 大小寫。缺少本機位址時不會編造位址。URI `peers` payload 與 AmneziaWG 線協定混淆參數不受支援，不會靜默降級。端點使用既有 Node host/port 欄位。Mihomo `peers` 與 sing-box endpoint 對映見[訂閱參考](./subscription.md)。
 
 ### AnyTLS
 
@@ -832,11 +828,11 @@ VLESS 依以下規則選擇 TLS：
 
 REALITY 僅使用 TLS 1.3，首次嘗試依次通告 hybrid `X25519MLKEM768` 與預設 classic `X25519` share。僅當握手完成後收到非 ed25519 葉憑證，才向同一對端新建一次僅使用 X25519 的連線；新連線仍須通過設定的 REALITY key/HMAC 認證，之後才能傳送代理資料。
 
-兩次嘗試共享 `3 × connect_timeout` 的 setup deadline，不增加設定項。這個觸發結果沒有經過認證，不是伺服器端版本檢測。ed25519 HMAC 錯誤、TLS/IO 錯誤和 HRR 仍然是最終失敗。每條連線只 seal 一次 ClientHello，不復用 key/nonce。參見[相容與認證邊界](../design/outbound.md)。
+兩次嘗試共享 `3 × connect_timeout` 的 setup deadline，不增加設定項。這個觸發結果沒有經過認證，不是伺服器端版本檢測。ed25519 HMAC 錯誤、TLS/IO 錯誤和 HRR 仍然是最終失敗。每條連線只 seal 一次 ClientHello，不復用 key/nonce。參見[相容與認證邊界](../design/outbound.md#伺服器認證與指紋約束)。
 
 裸 TCP 池只接納握手前保持靜默的 socket。任何排隊的伺服器端位元組，包括致命 TLS 警報，都會讓該裸連線在接納或取出時被拒絕；沒有 SNI/警報特例，也不會重試握手。已經完成協定準備的就緒流即使緩衝了有效應用資料，也不會因此被拒絕。
 
-REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝限制取決於伺服器端版本。文件中的 sing-box 1.12 / MetaCubeX-uTLS 1.8.0 對端使用 8192 位元組緩衝區，包含訊框開銷，這不是 honk 統一的憑證上限。參見[伺服器端版本約束](../design/outbound.md)。REALITY 設定方案還會加入 ed25519；被忽略的 `fp` 和全域 Chrome-oriented 模式都不承諾精確的瀏覽器身分。
+REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝限制取決於伺服器端版本。文件中的 sing-box 1.12 / MetaCubeX-uTLS 1.8.0 對端使用 8192 位元組緩衝區，包含訊框開銷，這不是 honk 統一的憑證上限。參見[伺服器端版本約束](../design/outbound.md#伺服器認證與指紋約束)。REALITY 設定方案還會加入 ed25519；被忽略的 `fp` 和全域 Chrome-oriented 模式都不承諾精確的瀏覽器身分。
 
 ## TLS 指紋與 ECH
 
@@ -867,9 +863,36 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 真正的 ECH 遭拒後交握失敗，不降級重試。無法選出支援的設定時，`utls` 傳送 ECH GREASE。
 探索使用引導解析器或系統第一部名稱伺服器，IP 位址略過探索。格式錯誤的回覆視為查無記錄並快取五分鐘，通訊端保護遭拒仍會中止撥號。
 
+## WireGuard
+
+`wireguard://` 和 `wg://` 同時接受 v2rayN 的 userinfo 私鑰形式及 Hiddify 的 `pk` query 形式。所有金鑰欄位接受標準或 URL-safe base64，可帶或不帶填充，解碼後必須恰好 32 位元組；序列化統一為帶填充的標準 base64。請對 userinfo 和 query 中的金鑰做百分號編碼，尤其是 `/` 與 `+`；query 中未編碼的 `+` 也會保留為金鑰資料。錯誤和診斷不會回顯憑據。重複鍵與別名必須在類型規範化後相同。每個節點恰好一個 peer；多 peer 條目會遭拒，訂閱中的其他有效條目仍可保留。
+
+| 分享連結 query | 規範欄位 | 接受的別名 / 規則 |
+| --- | --- | --- |
+| userinfo 或 `privatekey` | `wg_private_key` | `private_key`、`private-key`、`privateKey`、`pk`；userinfo 與 query 必須一致 |
+| `publickey` | `wg_public_key` | `public_key`、`public-key`、`publicKey`、`peer_pk`、`peer_public_key` |
+| `presharedkey` | `wg_preshared_key` | `preshared_key`、`pre_shared_key`、`pre-shared-key`、`presharedKey`、`psk` |
+| `address` | `wg_addresses` | `local_address`、`local-address`；逗號分隔的主機 IP，可帶前綴；獨立 `selfIP` / `selfIPv6` 宣告必須一致 |
+| `mtu` | `wg_mtu` | 預設值及依位址族區分的範圍見上表；格式錯誤不會靜默回退預設值 |
+| `keepalive` | `wg_keepalive` | `keep-alive`、`persistent-keepalive`、`persistent_keepalive`、`persistent_keepalive_interval`；無號 16 位元整數秒數 |
+| `reserved` | `wg_reserved` | `client_id`、`client-id`；三個逗號分隔的十進位位元組，或解碼後恰好三個位元組的 base64 |
+| `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗號分隔 IP/CIDR，省略時預設兩個全路由前綴 |
+| `udp` | `network` | `1`/`true` 允許，`0`/`false` 關閉；若同時給出封包 `network` 則必須一致 |
+| `tcp_congestion_control` | `wg_tcp_congestion_control` | `tcp-congestion-control`；不分大小寫的 `cubic`（預設，編碼分享連結時省略）或 `bbr` |
+
+WireGuard query 別名忽略 ASCII 大小寫。缺少本機位址時不會編造位址。URI `peers` payload 與 AmneziaWG 線協定混淆參數不受支援，不會靜默降級。端點使用既有 Node host/port 欄位。Mihomo `peers` 與 sing-box endpoint 對映見[訂閱參考](./subscription.md)。
+
+範例（使用合成的 32 位元組 Base64 金鑰）：
+
+```dae
+node {
+    wg_edge: 'wireguard://AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=@edge.example:51820?publickey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=&address=172.16.0.2/32,fd00::2/128&mtu=1280&keepalive=25#wg-edge'
+}
+```
+
 ## 鏈式節點
 
-鏈式節點依次經過其他節點到達目的地。依入口到出口的順序列出各跳的節點名，以 `->` 分隔：
+TCP 和 UDP 鏈式代理都支援 2–4 跳。依入口到出口的順序列出節點名稱，用 `->` 分隔。
 
 ```dae
 node {
@@ -881,7 +904,7 @@ node {
 }
 ```
 
-honk 像連線到其他節點一樣連線到入口的伺服器。之後每一跳都在前面各跳建立的串流裡完成自己的握手，最後由出口連線到目的地。鏈式節點是一般節點：群組可以用 `filter` 或群組的 `final` 選中它，路由規則透過這樣的群組到達它，API 列出它時協定為 `chain`（Clash 類型為 `Chain`）。
+honk 依一般方式連線到入口。後續各跳使用前一跳提供的串流或 UDP 關聯，最後由出口連線到目的地。群組可透過 `filter` 或 `final` 選取鏈式節點，路由規則透過群組使用這條鏈。API 將鏈式節點的協定顯示為 `chain`，Clash 類型為 `Chain`。
 
 這種條目寫法是 honk 的擴充，見[方言參考](./dialect.md#node-與-subscription-條目)。
 
@@ -910,25 +933,51 @@ honk 像連線到其他節點一樣連線到入口的伺服器。之後每一跳
 | 之後各跳，包括出口 | SOCKS5；Shadowsocks；不使用 XHTTP 的 Trojan 與 VMess；不使用 Vision、Encryption、XHTTP 或 TCP 多路複用（`mux=h2mux` 或 Mux.Cool）的 VLESS |
 | 經資料報的後續跳點 | Hysteria2、TUIC 或 Juicity；前綴須能轉送 UDP，Hy2 跳埠還須支援多目的地收發 |
 
-AnyTLS 和 WireGuard 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx`。後續跳點拒絕依網域名稱探索 ECH；靜態 ECH、IP 字面值 TLS 伺服器名稱和 REALITY 不需要該查詢。
+AnyTLS 和 WireGuard 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx`。
 
-鏈式節點沒有自己的伺服器位址、連接埠、憑據或分享連結。dae 宣告和扁平 JSON、YAML、TOML 的 `hops` 清單都依入口到出口的順序參照 2–4 個節點名稱。設定組裝後，從協定 `chain` 和依序解析出的各實體節點 ID 衍生鏈 ID。只更改鏈名，或只更改某一跳的名稱並同步更新參照，都會保留鏈 ID。替換任一跳且使該跳的實體節點 ID 改變（例如更新位址、憑據或協定），或改變各跳 ID 的順序、數量，都會產生新的鏈 ID。兩條鏈的各跳 ID 及順序相同時，設定會以 `duplicate-node-id` 遭拒。
+honk 依一般方式解析入口伺服器。串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。後續跳點拒絕依網域名稱探索 ECH；靜態 ECH、IP 字面值 TLS 伺服器名稱和 REALITY 不需要該查詢。
 
-限制：
+鏈式節點沒有自己的伺服器位址、連接埠、憑據或分享連結。dae 宣告和扁平 JSON、YAML、TOML 的 `hops` 清單都依入口到出口的順序參照 2–4 個節點名稱。設定組裝後，從協定 `chain` 和依序解析出的各實體節點 ID 衍生[鏈 ID](#節點身分)。只更改鏈名，或只更改某一跳的名稱並同步更新參照，都會保留鏈 ID。替換任一跳且使該跳的實體節點 ID 改變（例如更新位址、憑據或協定），或改變各跳 ID 的順序、數量，都會產生新的鏈 ID。兩條鏈的各跳 ID 及順序相同時，設定會以 `duplicate-node-id` 遭拒。一般節點的 ID 規則維持不變。
 
-- 純串流的多跳 UDP 保留對入口及後續跳點的原有限制。資料報跳點必須使用前一跳實際提供的 UDP 載體；固定目的地的載體不支援跳埠。
-- UDP 出口可用允許 UDP 的 Trojan、允許 UDP 的 VMess UoT v2、關閉多工且編碼為 `auto` 或 `native` 的 VLESS、Hysteria2、TUIC 或 Juicity。
-- VLESS 隧道出口即使設定為 `auto`，也會對所有獲准的連接埠使用原生 UDP。每條流各自開啟傳輸，只接受來自該流目的對端的回覆。
-- 設定鏈使用 Trojan 或 VMess UoT v2 出口時，在同一條鏈的執行階段和同一回覆位址模式下，同一用戶端來源的多個目的地可以共用一個關聯和接收器。由群組出口組成的多跳路由會為每條流各自開啟傳輸。折疊成單一節點的路由會使用該節點的一般 UDP 傳輸。
-- 鏈不預熱。實體入口可重用其 session；後置 QUIC 連線僅在同一世代的相同有序前綴上重用。
-- 串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。
+### UDP 轉送
+
+設定鏈和群組出口路由都依設定順序轉送 UDP。honk 檢查相鄰兩跳的傳輸方式是否相容。
+
+| UDP 出口 | 設定要點 |
+| --- | --- |
+| Shadowsocks AEAD 或 Shadowsocks 2022 | 可在鏈尾連續使用多個 Shadowsocks 節點。 |
+| Trojan 或 VMess | 在出口啟用 UDP。使用 VMess 時，開啟 `udp_over_tcp`（UoT v2）。 |
+| VLESS | 啟用 UDP，關閉多工，編碼選 `auto` 或 `native`。兩種設定在隧道內都使用原生 UDP。 |
+| Hysteria2、TUIC 或 Juicity | 前一跳需支援 UDP 轉送。啟用 Hysteria2 跳埠時，前一跳還需支援多目標 UDP。 |
+
+在使用 Trojan、VMess UoT v2 或原生 VLESS 出口的純串流鏈中，入口也需支援隧道撥號。VLESS 隧道出口為每條流各自建立傳輸，並依目標位址和連接埠核對回覆來源。
+
+**Shadowsocks 出口**
+
+| 路徑 | UDP 轉送方式 |
+| --- | --- |
+| `VLESS Vision → SS2022` | 入口透過單一 XUDP 工作階段向 SS2022 傳送資料報。 |
+| `SOCKS5 → Trojan → SS → SS2022` | SOCKS5 建立到 Trojan 的 TCP 連線。Trojan 向 SS 傳送 UDP，SS 再轉送給 SS2022。 |
+| 所有節點皆為 Shadowsocks | 入口向第二跳傳送 UDP，後續節點依序轉送。 |
+
+- 後續節點可透過 Trojan、VMess UoT v2、原生 VLESS、Hysteria2、TUIC 或 Juicity 向 Shadowsocks 伺服器傳送 UDP。入口還可使用 SOCKS5 或 Shadowsocks。Trojan 或 VMess 入口直接向下一台 Shadowsocks 伺服器傳送 UDP 時，不支援 XHTTP。
+- VLESS 入口可使用單一工作階段的 XUDP（包括 XHTTP 或 Vision）。入口使用原生 UDP 或 UoT v2 時，不支援 XHTTP、Vision 和 VLESS Encryption。
+- 若入口透過串流連線至後續 UDP 傳送節點，且中間不經過資料包隧道，Vision 入口必須使用直連 TCP，不能啟用 XHTTP 或 VLESS Encryption。
+- 若廣域網路徑的 PMTU 不確定且較大的 QUIC 資料包遺失，可嘗試在 QUIC 節點上明確設定 `mtu=1252`，限制通告的接收上限。
+- 傳送節點的 UDP 原則需允許連線至下一台 Shadowsocks 伺服器的連接埠。伺服器的網域名稱由前一跳解析，已固定 IP 時使用該位址。
+- 資料報加上各層標頭和填充後的總長度應在傳送節點的承載上限內。
+
+### 選擇、連線池與健康
+
+- 設定鏈使用 Shadowsocks、Trojan 或 VMess UoT v2 出口時，同一用戶端來源存取不同目的地可共用一個 UDP 關聯和接收器。共用時，鏈的執行階段與回覆位址模式須相同。
+- 多跳群組出口路由為每條流各自建立傳輸。路由合併為單一節點時，使用該節點本身的 UDP 傳輸方式。
+- 鏈式節點按需連線。入口可以重用工作階段。在同一設定世代內，從入口到某個 QUIC 節點的路徑及順序相同時，該節點可重用連線。
 - dae 中既無節點篩選條件、也無子群組的群組預設納入全部代理節點，其中也包括鏈和各實體跳。出口無法直接連線時，用 `filter` 將它排除。
 - 訂閱重新整理前後只要有一份設定含鏈，明確指定且無節點篩選條件的成員清單只會重新繫結或移除成員，不會自動加入無關節點。前後均無鏈時，沒有篩選條件也沒有子群組的群組沿用原行為，也會納入新增的一般節點；這次重新整理不會讓該群組日後自動納入鏈。
-- TCP 撥號結果與一般 TCP 健康狀態歸屬於鏈自己的 ID。策略選定鏈時，Score 使用該鏈作為選定的葉節點。重新載入產生新鏈 ID 時，新鏈不會承接舊鏈的健康狀態。設定 HTTP 檢查目標時，TCP 探測會經過整條鏈。缺少 HTTP 檢查目標時，原始 TCP 探測不會為沒有伺服器端點的鏈記錄樣本，兩種位址族的 TCP 健康狀態都維持原狀。一般扁平節點即使 `address` 為空，仍依原有規則處理。仍能透過失效鏈成功連線的 TCP 流量或符合復原條件的 HTTP 探測，可以復原 TCP 健康狀態。另見[原生探測](./api.md#有界探測)與 [Clash 延遲測量](./api.md#延遲測量)。
+- TCP 撥號結果與一般 TCP 健康狀態歸屬於鏈自己的 ID。策略選定鏈時，Score 使用該鏈作為選定的葉節點。設定 HTTP 檢查目標時，TCP 探測會經過整條鏈。`tcp_check_url` 為空時，原始 TCP 探測不適用於鏈，其 TCP 健康狀態維持不變。一般節點（包括 `address` 為空的扁平節點）保留原有的原始探測行為。仍能透過失效鏈成功連線的 TCP 流量可復原其 TCP 健康狀態；連續兩次成功的手動 Clash 延遲檢查也可復原其 TCP IPv4 健康狀態。重新載入產生新鏈 ID 時，新鏈會以新的存活狀態註冊。參見[原生探測](./api.md#有界探測)、[Clash 延遲測量](./api.md#延遲測量)與 [CLI delay](./cli.md#delay)。
 - 路由 UDP 健康狀態依繫結的實體跳點及有序前綴記錄。實際送達的 UDP 回覆可以確認路徑。故障歸屬和復原條件見[出口存活](./groups.md#出口存活)。
-- 鏈式流量可能對實體入口節點造成傳輸壓力。後置 QUIC 跳點的壓力只記在本世代通往該跳點的有序前綴上，不計入該跳點的獨立節點，也不彙總至整條鏈。
-- 原生 API 的節點介面只能用分享連結建立節點，也拒絕刪除鏈式節點；請在設定中管理鏈式節點。
-- Clash 連線的 `chains` 先列出各跳（出口在前），再列出鏈式節點及其所在的群組。
+- 鏈式流量可能對實體入口節點造成傳輸壓力。後置 QUIC 跳點的壓力只記在本世代通往該跳點的有序前綴上，不計入該跳點的獨立節點，也不彙總至整條鏈。參見[出站設計](../design/outbound.md#鏈式節點)。
+- 可在設定中管理鏈式節點，也可透過[原生節點項目管理](./api.md#主檔案項目與-geodata-管理)維護主檔案中的鏈式節點；連線中的跳點順序見 [Clash 連線回報](./api.md#endpoint-表)。
 
 ## 分享連結 scheme
 
@@ -944,8 +993,8 @@ XHTTP 以外，未知查詢 key 會被忽略，因此拼錯 key 名不會報錯�
 | `hysteria2://` | 上述 Hysteria2 查詢參數對映；也接受 `hysteria://` |
 | `tuic://` | 上述 TUIC userinfo 與 QUIC 調校 |
 | `juicity://` | Juicity userinfo 與共用 QUIC/TLS 查詢參數 |
-| `wireguard://`、`wg://` | 單 peer WireGuard 使用者資訊/查詢參數中的金鑰、隧道位址、路由及 WARP reserved 位元組；必須明確提供端點連接埠 |
 | `socks5://` | SOCKS5 userinfo；也接受 `socks4://` 和 `socks4a://`，但仍使用 SOCKS5 協定，因此不能連線僅支援 SOCKS4 的伺服器端 |
+| `wireguard://`、`wg://` | 單 peer WireGuard 使用者資訊/查詢參數中的金鑰、隧道位址、路由及 WARP reserved 位元組；必須明確提供端點連接埠 |
 
 明文 `method:password` userinfo 中的方法本身可以是 Base64，例如 `ss://YWVzLTEyOC1nY20=:password@host:port`。無法得到方法和密碼的 userinfo 會整體當成密碼，方法回退到 `aes-128-gcm`。
 

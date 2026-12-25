@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use honk_netstack::{FlowId, MemoryBudget, Ready, Rx, Stack};
+use honk_config::datapath::TcpCongestionControl;
+use honk_netstack::{CongestionControl, FlowId, MemoryBudget, Ready, Rx, Stack};
 use parking_lot::Mutex;
 use rand::RngExt as _;
 use tokio::sync::{Notify, watch};
@@ -223,6 +224,13 @@ fn region_need(plaintext: usize) -> usize {
     (plaintext + WG_OVERHEAD).max(MIN_REGION)
 }
 
+fn congestion_control(cc: TcpCongestionControl) -> CongestionControl {
+    match cc {
+        TcpCongestionControl::Cubic => CongestionControl::Cubic,
+        TcpCongestionControl::Bbr => CongestionControl::Bbr,
+    }
+}
+
 pub(super) struct Inner {
     pub(super) stack: Stack,
     tunn: Tunn,
@@ -317,6 +325,7 @@ impl Shared {
         let mut secret = [0u8; 32];
         rand::rng().fill(&mut secret);
         let mut stack_cfg = honk_netstack::Config::new(secret);
+        stack_cfg.congestion_control = congestion_control(wg.tcp_congestion_control);
         stack_cfg.mtu = mtu;
         stack_cfg.local_v4 = wg.local_v4;
         stack_cfg.local_v6 = wg.local_v6;
@@ -863,7 +872,7 @@ fn transient(error: &io::Error) -> bool {
 }
 
 async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Registry>) {
-    let _finalize = Finalize(Arc::clone(&shared), registry);
+    let finalize = Finalize(Arc::clone(&shared), registry);
     let mut rx = RxBatch::new(&io, mtu);
     let mut spare = OutBuf::new(mtu);
     let mut next_tick = Instant::now() + TICK;
@@ -918,8 +927,12 @@ async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Regis
             (pump.more || rx_busy, deadline, guard.endpoint)
         };
         if !spare.is_empty() {
-            io.send_all(endpoint, &spare.buf[..spare.tail], &spare.lens)
-                .await;
+            io.send_all(endpoint, &spare.buf[..spare.tail], &spare.lens, |fact| {
+                if let Some(registry) = finalize.1.upgrade() {
+                    registry.socket_errors.report(fact);
+                }
+            })
+            .await;
             let seq = spare.last_seq;
             shared.flushed.send_if_modified(|flushed| {
                 let advance = *flushed < seq;

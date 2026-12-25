@@ -27,7 +27,7 @@ mod registered;
 mod registry;
 
 pub(crate) use chain::PacketPrefix;
-pub use direct::DirectMark;
+pub use direct::{DirectMark, SocketPurpose};
 pub(crate) use error::HopIoFailure;
 #[cfg(test)]
 pub(crate) use error::io_node_failure;
@@ -39,14 +39,13 @@ pub use error::{
 };
 pub(crate) use error::{
     QuicCarrierFault, find_cause, io_packet_rejection, io_target_failure, is_target_failure,
-    node_failure_cause, node_failure_episode, quic_carrier_error, quic_carrier_io_error,
-    retain_typed_io_error, send_size_refusal, shared_failure_cause,
+    next_cause, node_failure_cause, node_failure_episode, nonphysical_hop, quic_carrier_error,
+    quic_carrier_io_error, retain_typed_io_error, send_size_refusal, shared_failure_cause,
 };
 pub use outbound::{
     PacketOutbound, ProbeableOutbound, SharedSourceContext, SharedSourceKey, SharedSourceOutbound,
     TcpOutbound, TunnelDialOptions, WarmOutcome, WarmRequirement, WarmableOutbound,
 };
-use packet::prepare_detached_quic_transport;
 pub use packet::{
     AtomicDatagrams, BatchSendError, DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport,
     PacketAuthority, PacketOperation, PacketSend, PacketSlots, PacketTransport,

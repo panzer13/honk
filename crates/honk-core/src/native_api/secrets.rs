@@ -2,9 +2,109 @@
 
 use honk_config::{
     Config,
+    node::Node,
     parser::{SourceSnapshot, source_edit::visit_listener_secret_values},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+pub(super) const MAX_DISPLAY_NAME_BYTES: usize = 128;
+
+/// Bounded Aho-Corasick credential matcher; fails closed (`is_match == true`) if construction fails.
+pub(super) struct CredentialMatcher(Option<aho_corasick::AhoCorasick>);
+
+impl CredentialMatcher {
+    pub(super) fn from_values<'a>(values: impl IntoIterator<Item = Cow<'a, str>>) -> Self {
+        let set: HashSet<_> = values
+            .into_iter()
+            .filter(|v| !v.is_empty() && v.len() <= MAX_DISPLAY_NAME_BYTES)
+            .collect();
+        Self(aho_corasick::AhoCorasick::new(set.iter().map(|v| v.as_bytes())).ok())
+    }
+
+    pub(super) fn from_configs(configs: &[&Config]) -> Self {
+        let mut set = HashSet::<Cow<'_, str>>::new();
+        for c in configs {
+            set.extend(
+                c.subscriptions
+                    .iter()
+                    .map(|s| Cow::Borrowed(s.url.as_str())),
+            );
+            set.extend(
+                c.dns
+                    .upstream
+                    .iter()
+                    .map(|u| Cow::Borrowed(u.address.as_str())),
+            );
+            for node in &c.nodes {
+                visit_node_credentials(node, |v| {
+                    set.insert(v);
+                });
+            }
+        }
+        Self::from_values(set)
+    }
+
+    pub(super) fn is_match(&self, text: &str) -> bool {
+        self.0.as_ref().is_none_or(|matcher| matcher.is_match(text))
+    }
+}
+
+/// Credential spellings that must never be copied into a display name, even from another node.
+pub(super) fn visit_node_credentials<'a>(node: &'a Node, mut visit: impl FnMut(Cow<'a, str>)) {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    };
+    use honk_config::node::OutboundConfig;
+    let pair = match &node.outbound {
+        OutboundConfig::Shadowsocks(o) => [o.password.as_deref(), None],
+        OutboundConfig::Trojan(o) => [o.password.as_deref(), None],
+        OutboundConfig::Vmess(o) => [o.uuid.as_deref(), None],
+        OutboundConfig::Vless(o) => [
+            o.uuid.as_deref(),
+            o.encryption.as_deref().filter(|_| o.is_encrypted()),
+        ],
+        OutboundConfig::Socks5(o) => [o.username.as_deref(), o.password.as_deref()],
+        OutboundConfig::Hysteria2(o) => [o.auth.as_deref(), o.obfs.as_deref()],
+        OutboundConfig::Tuic(o) => [o.uuid.as_deref(), o.password.as_deref()],
+        OutboundConfig::Juicity(o) => [o.uuid.as_deref(), o.password.as_deref()],
+        OutboundConfig::AnyTls(o) => [o.password.as_deref(), None],
+        OutboundConfig::WireGuard(o) => {
+            for key in [&o.private_key, &o.public_key, &o.preshared_key]
+                .into_iter()
+                .flatten()
+            {
+                // An unpadded spelling also matches the padded form.
+                let text = STANDARD_NO_PAD.encode(key.as_bytes());
+                if text.contains(['+', '/']) {
+                    visit(Cow::Owned(URL_SAFE_NO_PAD.encode(key.as_bytes())));
+                }
+                visit(Cow::Owned(text));
+            }
+            [None, None]
+        }
+        OutboundConfig::Direct | OutboundConfig::Block | OutboundConfig::Chain(_) => [None, None],
+    };
+    for value in pair
+        .into_iter()
+        .chain(node.tls().into_iter().flat_map(|tls| {
+            [
+                tls.reality_public_key.as_deref(),
+                tls.reality_short_id
+                    .as_deref()
+                    .filter(|s| s.len() >= MIN_MASKED_SECRET),
+                tls.ech_config.as_deref(),
+                tls.pin_sha256.as_deref(),
+            ]
+        }))
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        visit(Cow::Borrowed(value));
+    }
+}
 
 /// Shorter secrets are not masked: a one-byte value would erase every
 /// occurrence of that byte from every response.
@@ -27,7 +127,7 @@ impl ListenerSecrets {
             values.push(native_secret.to_owned());
         }
         for source in sources.iter().filter(|source| source.contains_api_secret) {
-            let parsed = visit_listener_secret_values(source, |value| {
+            let parsed = visit_listener_secret_values(source, |_, value| {
                 if value.len() >= MIN_MASKED_SECRET {
                     values.push(value.to_owned());
                 }
@@ -92,6 +192,12 @@ impl ListenerSecrets {
         self.spellings().any(|secret| text.contains(secret))
     }
 
+    /// Whether any spelling occurs more often in `after` than in `before`.
+    pub(crate) fn more_in(&self, before: &str, after: &str) -> bool {
+        self.spellings()
+            .any(|secret| occurrences(after, secret).count() > occurrences(before, secret).count())
+    }
+
     pub(crate) fn mask_borrowed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         if self.contains(text) {
             std::borrow::Cow::Owned(self.mask(text).0)
@@ -106,11 +212,8 @@ impl ListenerSecrets {
         }
         let mut hidden = vec![false; text.len()];
         for secret in self.spellings() {
-            let mut offset = 0;
-            while let Some(relative) = text[offset..].find(secret) {
-                let start = offset + relative;
+            for start in occurrences(text, secret) {
                 hidden[start..start + secret.len()].fill(true);
-                offset = start + text[start..].chars().next().unwrap().len_utf8();
             }
         }
         let mut masked = String::new();
@@ -209,6 +312,16 @@ impl ListenerSecrets {
     }
 }
 
+/// Start of every occurrence of the nonempty `secret`, overlapping ones included.
+fn occurrences<'a>(text: &'a str, secret: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let start = offset + text[offset..].find(secret)?;
+        offset = start + text[start..].chars().next()?.len_utf8();
+        Some(start)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +398,38 @@ mod tests {
             secrets.mask("ordinary content"),
             ("ordinary content".into(), false)
         );
+    }
+
+    #[test]
+    fn more_in_counts_raw_escaped_and_overlapping_occurrences() {
+        let raw = ListenerSecrets::new(&[], "listener-token");
+        for (before, after, expected) in [
+            ("plain", "listener-token", true),
+            ("listener-token", "listener-token", false),
+            ("listener-token", "listener-token listener-token", true),
+            ("listener-token listener-token", "listener-token", false),
+        ] {
+            assert_eq!(raw.more_in(before, after), expected, "{before} -> {after}");
+        }
+        let quoted = ListenerSecrets::new(&[], "quoted\"token");
+        let escaped = r#"quoted\"token"#;
+        let doubled = format!("{escaped} {escaped}");
+        for (before, after, expected) in [
+            ("plain", escaped, true),
+            (escaped, escaped, false),
+            (escaped, doubled.as_str(), true),
+        ] {
+            assert_eq!(
+                quoted.more_in(before, after),
+                expected,
+                "{before} -> {after}"
+            );
+        }
+        let overlapping = ListenerSecrets::new(&[], "abababab");
+        assert!(overlapping.more_in("abababab", "ababababab"));
+        assert!(!overlapping.more_in("ababababab", "ababababab"));
+        assert!(!overlapping.more_in("ababababab", "abababab"));
+        let short = ListenerSecrets::new(&[], "short");
+        assert!(!short.more_in("", "short short"));
     }
 }

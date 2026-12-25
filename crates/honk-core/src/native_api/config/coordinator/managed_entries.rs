@@ -1,9 +1,10 @@
 use super::*;
+use crate::native_api::groups::MemberExpectation;
 use crate::native_api::management::{Completion, Mutation, NodeSource};
 use honk_config::parser::source_edit::{
-    SubscriptionEdit, append_chain_node_source, append_node_source, append_subscription_source,
-    edit_subscription_source, remove_chain_node_source, remove_node_source,
-    remove_subscription_source,
+    GroupRemovalError, SubscriptionEdit, append_chain_node_source, append_node_source,
+    append_subscription_source, edit_subscription_source, remove_chain_node_source,
+    remove_group_source, remove_node_source, remove_subscription_source,
 };
 use honk_config::subscription::Subscription;
 
@@ -13,11 +14,17 @@ enum Plan {
 }
 
 struct PlannedEdit {
+    /// The accepted source `content` replaces: the main source, or a group's declaring source.
+    source: usize,
     content: String,
     outcome: PlannedOutcome,
 }
 
 enum PlannedOutcome {
+    CreateGroup {
+        name: String,
+        members: MemberExpectation,
+    },
     CreateNode {
         name: String,
     },
@@ -32,6 +39,7 @@ enum PlannedOutcome {
 }
 
 enum PreparedOutcome {
+    CreateGroup(String),
     CreateNode(Option<uuid::Uuid>),
     CreateProvider(Option<uuid::Uuid>),
     EditProvider {
@@ -45,12 +53,19 @@ impl PlannedOutcome {
     fn new_provider(&self) -> Option<String> {
         match self {
             Self::CreateProvider { name } => Some(name.clone()),
-            Self::CreateNode { .. } | Self::EditProvider { .. } | Self::Delete => None,
+            Self::CreateNode { .. }
+            | Self::CreateGroup { .. }
+            | Self::EditProvider { .. }
+            | Self::Delete => None,
         }
     }
 
-    fn resolve(self, candidate: &Config) -> PreparedOutcome {
-        match self {
+    fn resolve(self, candidate: &Config) -> Result<PreparedOutcome, ApiError> {
+        Ok(match self {
+            Self::CreateGroup { name, members } => {
+                members.check(candidate, &name)?;
+                PreparedOutcome::CreateGroup(name)
+            }
             Self::CreateNode { name } => PreparedOutcome::CreateNode(
                 candidate
                     .nodes
@@ -73,7 +88,7 @@ impl PlannedOutcome {
                 had_replaced_nodes,
             },
             Self::Delete => PreparedOutcome::Delete,
-        }
+        })
     }
 }
 
@@ -81,18 +96,31 @@ impl PreparedOutcome {
     fn deferred_provider(&self) -> Option<uuid::Uuid> {
         match *self {
             Self::CreateProvider(id) => id,
-            Self::CreateNode(_) | Self::EditProvider { .. } | Self::Delete => None,
+            Self::CreateNode(_)
+            | Self::CreateGroup(_)
+            | Self::EditProvider { .. }
+            | Self::Delete => None,
         }
     }
 }
 
 fn plan_manage(
     active: &Config,
-    main: &SourceSnapshot,
-    catalog: &crate::observe::catalog::Catalog,
+    accepted: &Accepted,
+    service: &ConfigService,
+    identity: &crate::observe::catalog::CatalogIdentity,
     mutation: Mutation,
 ) -> Result<Plan, ApiError> {
+    let main = &accepted.update.sources[0];
     let edit = match mutation {
+        Mutation::CreateGroup(group) => {
+            let (content, name, members) = group.append(main, active, identity)?;
+            PlannedEdit {
+                source: 0,
+                content,
+                outcome: PlannedOutcome::CreateGroup { name, members },
+            }
+        }
         Mutation::CreateNode { name, source } => {
             if active.nodes.iter().any(|node| node.name == name) {
                 return Err(management::conflict());
@@ -110,11 +138,13 @@ fn plan_manage(
                 )
             })?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::CreateNode { name },
             }
         }
         Mutation::CreateProvider(input) => {
+            management::validate_provider_route(input.route.as_deref(), active)?;
             if active
                 .subscriptions
                 .iter()
@@ -122,17 +152,22 @@ fn plan_manage(
             {
                 return Err(management::conflict());
             }
-            let content =
-                append_subscription_source(main, &input.name, &input.url, &input.options())
-                    .map_err(|error| {
-                        management::unsupported_value(
-                            error.reason.unwrap_or(
-                                "The main source cannot hold this provider name, URL or user agent",
-                            ),
-                            json!({"resource":"/providers","fields":["name","url","user_agent"]}),
-                        )
-                    })?;
+            let content = append_subscription_source(
+                main,
+                &input.name,
+                &input.url,
+                &input.options(),
+            )
+            .map_err(|error| {
+                management::unsupported_value(
+                    error
+                        .reason
+                        .unwrap_or("The main source cannot hold this provider declaration"),
+                    json!({"resource":"/providers","fields":["name","url","user_agent","route"]}),
+                )
+            })?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::CreateProvider { name: input.name },
             }
@@ -159,7 +194,6 @@ fn plan_manage(
             }
             .map_err(|_| management::unsupported())?
             .ok_or_else(management::unsupported)?;
-            let identity = catalog.snapshot();
             let groups: Vec<_> = active
                 .groups
                 .iter()
@@ -183,6 +217,7 @@ fn plan_manage(
                 return Err(management::referenced(&groups, &chains));
             }
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::Delete,
             }
@@ -195,11 +230,16 @@ fn plan_manage(
                 .map_err(|_| management::unsupported())?
                 .ok_or_else(management::unsupported)?;
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::Delete,
             }
         }
         Mutation::EditProvider { id, patch } => {
+            management::validate_provider_route(
+                patch.route.as_ref().and_then(Option::as_deref),
+                active,
+            )?;
             let Some(subscription) = editable_subscription(active, &id)? else {
                 return Err(crate::native_api::providers::not_found());
             };
@@ -216,13 +256,14 @@ fn plan_manage(
                 user_agent: patch.user_agent.as_ref().map(Option::as_deref),
                 update_interval: patch.update_interval,
                 cache: patch.cache,
+                route: patch.route.as_ref().map(Option::as_deref),
             };
             let (content, target) =
                 edit_subscription_source(main, subscription, &active.assets, &options)
                     .map_err(|_| {
                         management::unsupported_value(
                             "Provider declaration cannot be updated with these values",
-                            json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache"]}),
+                            json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache","route"]}),
                         )
                     })?
                     .ok_or_else(management::unsupported)?;
@@ -242,6 +283,7 @@ fn plan_manage(
                         .iter()
                         .any(|node| node.subscription_id == Some(subscription.id));
             PlannedEdit {
+                source: 0,
                 content,
                 outcome: PlannedOutcome::EditProvider {
                     target: Box::new(target),
@@ -249,8 +291,107 @@ fn plan_manage(
                 },
             }
         }
+        Mutation::DeleteGroup { id, geodata } => {
+            let Some(name) = identity
+                .groups
+                .iter()
+                .find(|(_, value)| **value == id)
+                .map(|(name, _)| name.as_str())
+                .filter(|name| active.groups.iter().any(|group| group.name == *name))
+            else {
+                return Ok(Plan::AlreadyDeleted);
+            };
+            let secrets = service.secrets_with(active);
+            let (source, content) = match remove_group_source(&accepted.update.sources, name) {
+                Ok(Some(found)) => found,
+                Ok(None) => return Err(management::group_not_source_owned()),
+                Err(GroupRemovalError::DeclaredMoreThanOnce(indices)) => {
+                    let sources = indices
+                        .into_iter()
+                        .map(|index| {
+                            let path = super::super::source_path(accepted, index);
+                            secrets.mask(&path.to_string_lossy()).0
+                        })
+                        .collect();
+                    return Err(management::group_declared_more_than_once(sources));
+                }
+                Err(GroupRemovalError::Source(_)) => return Err(management::unsupported()),
+            };
+            let references =
+                group_references(active, geodata.as_deref(), name, &identity.groups, &secrets);
+            if !references.is_empty() {
+                return Err(management::group_referenced(&references));
+            }
+            PlannedEdit {
+                source,
+                content,
+                outcome: PlannedOutcome::Delete,
+            }
+        }
     };
     Ok(Plan::Apply(edit))
+}
+
+/// Every setting that names `name` as an outbound, nested group, final,
+/// default or download route. `geodata` is the stored download route, in
+/// force instead of the file's when present; upstream names are masked.
+fn group_references(
+    active: &Config,
+    geodata: Option<&crate::native_api::geodata::Sources>,
+    name: &str,
+    ids: &HashMap<String, String>,
+    secrets: &ListenerSecrets,
+) -> management::GroupReferences {
+    let settings = &active.experimental.native_api;
+    let stored = geodata.is_some()
+        && crate::native_api::geodata::route(settings, geodata)
+            == crate::native_api::geodata::Route::Group(name.to_owned());
+    management::GroupReferences {
+        routing_fallback: active.routing.default_outbound == name,
+        routing_rules: (1..)
+            .zip(&active.routing.rules)
+            .filter_map(|(ordinal, rule)| (rule.outbound.as_str() == name).then_some(ordinal))
+            .collect(),
+        dns_upstreams: active
+            .dns
+            .upstream
+            .iter()
+            .filter(|upstream| upstream.outbound.as_deref() == Some(name))
+            .map(|upstream| secrets.mask(&upstream.name).0)
+            .collect(),
+        groups: active
+            .groups
+            .iter()
+            .filter(|group| {
+                group.name != name
+                    && (group.groups.iter().any(|nested| nested == name)
+                        || group.final_outbound.as_deref() == Some(name)
+                        || group.default.as_deref() == Some(name))
+            })
+            .filter_map(|group| ids.get(&group.name).cloned())
+            .collect(),
+        download_routes: [
+            ("assets.route", active.assets.route == name),
+            (
+                "assets.geodata.route",
+                settings.geodata_download_detour == name,
+            ),
+            ("geodata.download", stored),
+            (
+                "assets.ui.route",
+                active.experimental.clash_api.external_ui_download_detour == name,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(path, named)| named.then_some(path))
+        .collect(),
+        providers: active
+            .subscriptions
+            .iter()
+            .filter(|subscription| subscription.download_detour == name)
+            .map(|subscription| subscription.id.to_string())
+            .collect(),
+    }
 }
 
 fn editable_subscription<'a>(
@@ -300,7 +441,8 @@ impl Worker {
     ) -> Result<Completion, ApiError> {
         let active = self.active.load().config.clone();
         let accepted = self.service.manage_admission()?;
-        let edit = match plan_manage(&active, &accepted.update.sources[0], catalog, mutation)? {
+        let identity = catalog.snapshot();
+        let edit = match plan_manage(&active, &accepted, &self.service, &identity, mutation)? {
             Plan::AlreadyDeleted => return Ok(Completion::Deleted(0)),
             Plan::Apply(edit) => edit,
         };
@@ -317,20 +459,20 @@ impl Worker {
 
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
-        let main = &accepted.update.sources[0];
-        let (candidate, sources, diagnostics, committed) = self
+        let source = &accepted.update.sources[edit.source];
+        let ((candidate, sources, diagnostics, committed), prepared) = self
             .prepare_replace(
-                &accepted.ids[&main.path],
+                &accepted.ids[&source.path],
                 edit.content,
                 Precondition::Internal {
-                    sha256: accepted.hashes[0].clone(),
+                    sha256: accepted.hashes[edit.source].clone(),
                     revision: accepted.revision.clone(),
                 },
                 edit.outcome.new_provider(),
                 self.service.principal(),
+                move |candidate| edit.outcome.resolve(candidate),
             )
             .await?;
-        let prepared = edit.outcome.resolve(&candidate);
         let deferred = prepared.deferred_provider();
         self.begin_record(&committed);
         let completion = self
@@ -380,6 +522,32 @@ impl Worker {
     ) -> Result<Completion, ApiError> {
         match outcome {
             PreparedOutcome::Delete => Ok(Completion::Deleted(1)),
+            PreparedOutcome::CreateGroup(name) => {
+                let current = self.active.load();
+                let identity = catalog.snapshot();
+                let id = identity
+                    .groups
+                    .get(&name)
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(unavailable_resource)?;
+                let group = current
+                    .group_manager
+                    .group(&name)
+                    .ok_or_else(unavailable_resource)?;
+                let (value, _) = crate::native_api::catalog::group_document_value(
+                    &self.service,
+                    &current.group_manager,
+                    group,
+                    &identity,
+                    alive_set,
+                    crate::native_api::catalog::GroupView::Detail,
+                );
+                Ok(Completion::Created {
+                    collection: "groups",
+                    id,
+                    value,
+                })
+            }
             PreparedOutcome::CreateNode(id) => {
                 // Capture under the publication barrier before the queue can delete this resource.
                 let current = self.active.load();
@@ -393,6 +561,7 @@ impl Worker {
                     alive_set,
                     id,
                     &secrets,
+                    false,
                 )
                 .ok_or_else(unavailable_resource)?;
                 Ok(Completion::Created {

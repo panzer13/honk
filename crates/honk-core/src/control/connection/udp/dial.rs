@@ -205,9 +205,10 @@ impl ControlPlaneHandle {
                 let timeout = connect_timeout;
                 let transport = match target.dial_ref() {
                     DialRef::Route(route) => {
-                        registry
-                            .dial_udp_route(generation, route, dst, domain, timeout)
+                        return registry
+                            .prepare_udp_route(generation, route, dst, domain, timeout, cold)
                             .await
+                            .map(PreparedEndpointTransport::Flow);
                     }
                     DialRef::Node(id) if cold => {
                         return registry
@@ -272,6 +273,8 @@ impl ControlPlaneHandle {
                     })
                 }
                 Err(error) => {
+                    crate::logging::audit_dial_failure("udp", &error);
+                    stats.report_socket_error(error.as_ref());
                     if let Some(attempt) = &mut native_attempt {
                         attempt.tcp_finished(Some(&error), node);
                     }

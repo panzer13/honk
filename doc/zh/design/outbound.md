@@ -163,7 +163,7 @@ capability 拒绝，调用方可以继续回退到配置中的冷候选。显式
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每个客户端源一条长度分帧 QUIC bi stream，承载所有目的地 |
 | `wireguard` | WireGuard 用户态隧道内的 TCP 流 | 每个客户端 source 一个隧道内 UDP socket，可寻址所有被允许的目的地 |
-| `chain` | 各跳使用前缀提供的流或数据报，见[链式节点](#链式节点) | UDP 出口支持 Trojan、VMess UoT v2、原生 VLESS 及 QUIC；配置链的 Trojan 或 VMess UoT v2 出口还支持共享源 |
+| `chain` | 后续各跳使用前一跳提供的流或数据报，见[链式节点](#链式节点) | UDP 出口支持 Shadowsocks、Trojan、VMess UoT v2、原生 VLESS 和 QUIC。配置链使用 Shadowsocks、Trojan 或 VMess UoT v2 出口时支持共享源关联。 |
 
 Shadowsocks 的传统 AEAD 和 2022 版本用一个 `MultiTargetTransport` 承载同一客户端
 source 的所有目的地。它只有一个连到服务端的带 mark socket 和一份加密状态。2022
@@ -781,7 +781,7 @@ raw socket。random-mode Direct 每次 write 最多确认并复制 8 KiB。Heade
 
 TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 和 BoringSSL。`DirectUdp` 通过 `honk-io` 驱动带 mark 的 socket；代理 DNS 使用选定的 `PacketTransport`。DoH3 使用内置的 `quiche::h3`。Hysteria2 保留专用的 `hysteria2/h3.rs` 认证交换，省略 `SETTINGS_H3_DATAGRAM`，以兼容官方 quic-go 服务端。
 
-`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；设置 `HONK_QUIC_BBR=v1` 时记录一次警告，仍使用同一控制器。Hysteria2 设置正值上传速率时改用 Brutal。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
+`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；设置 `HONK_QUIC_BBR=v1` 时记录一次警告，仍使用同一控制器。已跟踪的发送包数接近 65,536 时，quiche 暂停发送数据，为控制包预留空间。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
 
 ### BoringSSL crypto backend
 
@@ -820,7 +820,7 @@ replacement，现有流可以在旧 clone 上完成。移除最后一份 warm �
 | --- | --- | --- | --- |
 | TUIC v5（`src/proxy/tuic.rs`） | uni stream 上的 TLS-exporter 认证；每个流一条 TCP bi stream | QUIC datagram、分片，以及没有 datagram 时的 uni-stream fallback | 10 秒 heartbeat；默认 8 MiB stream 与 8 MiB connection 接收窗口，后者自动调整至最多 32 MiB，可由节点覆盖 |
 | Juicity（`src/proxy/juicity.rs`，已验证与 juicity-rs 服务端互通） | ALPN `h3`；TLS-exporter 认证；bi-stream header `[network][trojanc metadata]` | 每个客户端源一条 bi stream；打开时写一次 `[network=3][metadata]`，之后双向均为 `[metadata][u16 length][payload]` record，每条各自标明目的地或来源 | 上游 juicity/juicity-rs 默认 BBR；8 MiB stream 与 8 MiB connection 接收窗口，后者自动调整至最多 32 MiB |
-| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功状态 `233` | Native Hysteria2 QUIC datagram 与分片 | 正值 `hy2_up_mbps` 选择 该分支的定速 Brutal 控制器，否则 BBR；`hy2_down_mbps` 按 bytes/s 写入 `Hysteria-CC-RX`；同样默认 8/8 MiB 接收窗口，connection 窗口同样自动调整 |
+| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功状态 `233` | Native Hysteria2 QUIC datagram 与分片 | 连接从 BBR 开始，认证成功后、共享连接前只应用一次[协商的上传速率](../reference/nodes.md#hysteria2)。在 Brutal 模式下，quiche 最多提速 25% 补偿丢包，拥塞窗口为 `max(2 × 发送速率 × 平滑 RTT, 10 × MSS)`。默认接收窗口为 8/8 MiB，连接窗口自动调整。 |
 
 Go 版 `juicity-server` v0.4.3 有一个实现层面的 UDP relay 限制。它申请 1,500 字节
 buffer，池会把它扩成 2,048 字节，于是服务端会截断更大的分帧数据包。互操作实测中，
@@ -1016,7 +1016,15 @@ runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或�
 
 只有经隧道拨号的一跳返回 `RealityMaskCertificate` 才触发整链重拨。从入口重试一次，关闭 hybrid key share。失败尝试交还载体和它所持的物理拨号额度，下一次尝试独立获取和持有额度，并沿用原始拨号的准入范围、固定地址、开始时间、进度和绝对期限。入口自身的 REALITY 重试仍由它的 `dial_runtime` 处理。
 
-UDP 出口可以在流上使用 Trojan、VMess UoT v2 或原生 VLESS 封装，也可以在前缀 QUIC 连接上建立协议自身的 UDP 关联。纯流链保留对入口的原有限制。配置链的 Trojan 或 VMess UoT v2 出口可共享源关联；组出口多跳路由按流建立传输，单跳折叠沿用节点自己的规则。
+2–4 跳的 UDP 链支持 Shadowsocks 出口，出口前还可串联多个 Shadowsocks 节点。`descriptor::udp_carrier_index` 确定由哪一跳向这组节点中的第一台服务器发送 UDP。整条链都使用 Shadowsocks 时，由入口向第二跳发送 UDP。发送节点按自身的 UDP 策略检查下一台服务器的端口。
+
+honk 从出口开始，沿链反向逐层封装数据报。最内层写入应用的目标地址，其余各层写入下一台服务器的地址。未固定 IP 的服务器域名由前一跳解析。封装后的数据报总长度包含各层头部和填充，需满足发送节点的载荷上限。
+
+收到回包后，honk 从外向内逐层核对服务器端口并认证数据。服务器使用 IP 地址或固定地址时，还会核对来源 IP。各层认证通过后，honk 将最内层的来源地址和端口交给应用。
+
+Trojan、VMess UoT v2 和原生 VLESS 出口在已有流上封装 UDP。整条链都使用流时，入口也需支持在已有流上拨号。QUIC 出口使用前面各跳建立的连接创建 UDP 关联。
+
+配置链使用 Shadowsocks、Trojan 或 VMess UoT v2 出口时，同一客户端源访问多个目的地可共用一个 UDP 关联。组出口组成的多跳路由按流建立传输。合并为单个节点时，使用该节点自身的 UDP 传输方式。
 
 UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送完成都不会给出 UDP 成功证据，交付回复才确认路径。类型化传输故障可以定位到实体跳或有序前缀，见[出口存活](../reference/groups.md#出口存活)。
 
@@ -1025,7 +1033,7 @@ UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送�
 组的 [`exit`](../reference/groups.md#出口) 把选中的叶节点变成一条路由（`honk_config::route::Route`）。
 `group_graph::compose` 从叶节点自身或配置链的各跳开始，按从内到外的顺序附加组出口；只合并相邻的相同跳点。
 路由是选择结果，不是配置中的节点，所以没有 `NodeRuntime`。
-`ProxyRegistry::dial_ref` 把 `DialRef::Route` 交给 `ChainHandler::dial_route_tcp`，`ProxyRegistry::dial_udp_route` 把 UDP 交给 `ChainHandler::dial_route_udp`，两者都在 `RouteRuntime`（`src/runtime/route.rs`）上拨号，
+`ProxyRegistry::dial_ref` 把 `DialRef::Route` 交给 `ChainHandler::dial_route_tcp`，`ProxyRegistry::prepare_udp_route` 把 UDP 交给 `ChainHandler::prepare_route_udp`，两者都在 `RouteRuntime`（`src/runtime/route.rs`）上拨号，
 `RouteRuntime` 借用发起拨号的 generation 中各跳的 runtime。每个 generation 最多缓存 `MAX_ROUTE_RUNTIMES`（4096）个，超出后用不缓存的 runtime 拨号。
 上述逐跳规则同样适用。路由不存入连接池，也不触发补充。
 
@@ -1067,8 +1075,8 @@ UDP 为 `WgUdpTransport`）直接加锁调用 `tcp_read`/`tcp_write`/`udp_send`�
 registry 归 runtime 的所有者：control plane 的第一个 `OutboundRuntimeRegistry` 创建它，其重载后继代（`build_reusing*`）、DNS fork（`fork_for_dns`）与冷探测 runtime 继承它，
 所以单个 plane 内与过去的进程级表完全一样地共享隧道。同一进程中的两个 plane（嵌入方、测试）互不可见，也不会关闭对方的隧道；不带 runtime 的拨号（honk-tool、手工构造的节点）共用一个单独的进程级 registry。
 下文的内存预算仍是进程级的，隧道数量上限则按 registry 计。订阅列表常常在许多端点之间复用同一对密钥（WARP 风格），它们是不同的 peer，各有自己的隧道。runtime 获取隧道时，设置完全相同则共享现有隧道，
-否则替换它：旧隧道被关闭，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU 或 keepalive 的重载保持节点 ID，
-上一代还在排空的流不应记到该节点头上）。“设置”是除 `network`（只限制 UDP 流）以外的全部内容：端点、密钥、地址、MTU、keepalive、reserved 字节与 allowed IPs。
+否则替换它：旧隧道被关闭，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU、keepalive 或 `wg_tcp_congestion_control` 的重载保持节点 ID，
+上一代还在排空的流不应记到该节点头上）。“设置”是除 `network`（只限制 UDP 流）以外的全部内容：端点、密钥、地址、MTU、keepalive、reserved 字节、allowed IPs 与 TCP 拥塞控制。
 
 这里刻意包含重载后继代与 DNS fork runtime（它们对其他协议拥有全新的协议状态）：fork 另开会话会使业务 runtime 原有隧道的握手失效。
 owner 任务属于 registry 而不属于任何节点的 task owner（无论是否启用 `owned-tasks`）：它在失败、被替换、该 plane 的 `shutdown_wireguard_tunnels`、

@@ -689,7 +689,11 @@ def udp_trial(fixture, source, target, action, *, sock=None, mark=0, fragment=Fa
     payload = os.urandom(2000 if fragment else 53)
     with contextlib.ExitStack() as owned:
         if sock is None:
-            sock = wg.socket_at(owned, 'dut', (source, 0), socket.SOCK_DGRAM)
+            # SNAT keeps the source port on UPLINK. Keep those tuples out of later ephemeral binds.
+            port = 0
+            if source == LOCAL[0]:
+                port = 19001 if fragment else 19000
+            sock = wg.socket_at(owned, 'dut', (source, port), socket.SOCK_DGRAM)
         if mark:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
             assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == mark
@@ -827,9 +831,15 @@ def named_client(transport, comm, source, target, port, payload, sport='0', rece
 
 
 def named_probe(fixture, argv0, comm, transport, source, destination, payload, *args):
-    return json.loads(tun.run('bash', '-c', 'exec -a "$0" "$@"', argv0, sys.executable, '-I', '-B',
-                             SCRIPTS / 'host-daemon-peer.py', 'named', fixture.manifest, fixture.manifest_sha,
-                             transport, comm, source, *destination, payload.hex(), *args, namespace='dut').stdout)
+    before = fixture.packets(), wg.counters(fixture.maps, 'honk_gw_stats', range(32))
+    try:
+        return json.loads(tun.run('bash', '-c', 'exec -a "$0" "$@"', argv0, sys.executable, '-I', '-B',
+                                 SCRIPTS / 'host-daemon-peer.py', 'named', fixture.manifest, fixture.manifest_sha,
+                                 transport, comm, source, *destination, payload.hex(), *args, namespace='dut').stdout)
+    except subprocess.CalledProcessError as error:
+        # A dropped packet leaves its reason in the counters and no other trace.
+        after = fixture.packets(), wg.counters(fixture.maps, 'honk_gw_stats', range(32))
+        raise AssertionError((argv0, comm, transport, destination, error.stderr[-600:], before, after)) from error
 
 
 def process_identity(fixture):
@@ -2141,6 +2151,9 @@ def rawip_host_egress(fixture):
                 wg.ip('dut', 'link', 'set', name, 'up')
                 link = wg.links()[name]
                 assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 519 and link['linkinfo']['info_kind'] == 'tun'
+                if rows:
+                    # The replacement TCX link can be attached before its gate opens.
+                    fixture.binding(0, after=offset)
                 frames = {}
                 for lane, (src, dst) in enumerate(zip(sources, TARGET, strict=True)):
                     wg.add_address('dut', name, f'{src}/{128 if lane else 32}')

@@ -225,7 +225,11 @@ impl QuicRuntime {
     /// the winning transport already owns its connection/state clones. There
     /// is no await after slot mutation, so cancellation cannot publish a
     /// client without completing the commit.
-    pub(crate) async fn publish_client<T>(&self, client: Arc<T>) -> anyhow::Result<()>
+    pub(crate) async fn publish_client<T>(
+        &self,
+        client: Arc<T>,
+        on_publish: fn(&T),
+    ) -> anyhow::Result<()>
     where
         T: QuicRuntimeClient,
     {
@@ -244,19 +248,17 @@ impl QuicRuntime {
                 .into_erased()
                 .downcast::<T>()
                 .map_err(|_| anyhow::anyhow!("QUIC client slot type mismatch"))?;
-            if state.metrics_enabled {
-                client
-                    .enable_metrics(Arc::clone(&self.transport_quality))
-                    .await;
-            }
-            return Ok(());
         }
         if state.metrics_enabled {
             client
                 .enable_metrics(Arc::clone(&self.transport_quality))
                 .await;
         }
-        state.client = Some(client as Arc<dyn QuicRuntimeClient>);
+        // The slot lock keeps reconnects from observing a still-detached winner.
+        if state.client.is_none() {
+            on_publish(&client);
+            state.client = Some(client as Arc<dyn QuicRuntimeClient>);
+        }
         Ok(())
     }
 
@@ -773,6 +775,53 @@ impl Drop for EphemeralRuntimeGuard {
     }
 }
 
+/// Uncached private physical hops of a diagnostic group-exit route.
+#[derive(Debug)]
+pub struct EphemeralRouteGuard(Option<RouteRuntime>);
+
+impl EphemeralRouteGuard {
+    pub fn runtime(&self) -> &RouteRuntime {
+        self.0.as_ref().expect("route guard is open")
+    }
+
+    pub async fn close(&mut self) -> Result<(), RuntimeCleanupError> {
+        let Some(route) = &self.0 else { return Ok(()) };
+        // Stop every protocol before joining their common task owner.
+        for hop in route.hops() {
+            hop.request_close();
+        }
+        route.close_private().await;
+        let mut result = Ok(());
+        for hop in route.hops() {
+            hop.close().await;
+            if hop.tasks_failed() {
+                result = Err(RuntimeCleanupError);
+            }
+        }
+        self.0.take();
+        result
+    }
+}
+
+impl Drop for EphemeralRouteGuard {
+    fn drop(&mut self) {
+        if let Some(route) = self.0.take() {
+            for hop in route.hops() {
+                hop.request_close();
+            }
+            route.retire_private();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    route.close_private().await;
+                    for hop in route.hops() {
+                        hop.close().await;
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Registry build/validation errors. A failure here aborts the reload
 /// (the current generation stays live).
 #[derive(Debug, thiserror::Error)]
@@ -846,6 +895,11 @@ pub struct OutboundRuntimeRegistry {
 pub type SharedRuntimeRegistry = Arc<parking_lot::RwLock<Arc<OutboundRuntimeRegistry>>>;
 
 impl OutboundRuntimeRegistry {
+    /// Outer send drops belong to this plane, never to an individual WireGuard waiter.
+    pub fn wireguard_socket_errors(&self) -> &crate::socket_error::SocketErrorObserver {
+        &self.wireguard.socket_errors
+    }
+
     /// Build and validate a registry from the generation's node set.
     pub fn build(nodes: &[Node]) -> Result<Self, RuntimeRegistryError> {
         Self::build_reusing(
@@ -886,16 +940,7 @@ impl OutboundRuntimeRegistry {
         if node.chain_hops().is_some() {
             let admitted = self.admitted_chain_runtime(node)?;
             let owner = Arc::new(tasks::TaskOwner::default());
-            let build = |node: &Node, hops| {
-                NodeRuntime::build(
-                    node,
-                    true,
-                    Some(Arc::clone(&owner)),
-                    Arc::clone(&self.wireguard),
-                    self.vless_carrier_semaphore.clone(),
-                    hops,
-                )
-            };
+            let build = |node: &Node, hops| self.private_runtime(node, &owner, hops);
             let hops = admitted.chain_hops();
             let nodes = hops
                 .iter()
@@ -914,6 +959,40 @@ impl OutboundRuntimeRegistry {
         }
         NodeRuntime::validate_for_ephemeral(node)?;
         Ok(self.ephemeral_guarded_after_admission(node))
+    }
+
+    fn private_runtime(
+        &self,
+        node: &Node,
+        owner: &Arc<TaskOwner>,
+        hops: Option<RouteRuntime>,
+    ) -> Arc<NodeRuntime> {
+        NodeRuntime::build(
+            node,
+            true,
+            Some(Arc::clone(owner)),
+            Arc::clone(&self.wireguard),
+            self.vless_carrier_semaphore.clone(),
+            hops,
+        )
+    }
+
+    pub fn try_ephemeral_route_guarded(
+        &self,
+        route: &honk_config::route::Route,
+    ) -> Result<EphemeralRouteGuard, RuntimeRegistryError> {
+        let owner = Arc::new(TaskOwner::default());
+        RouteRuntime::with_hops(
+            route.hops(),
+            |id| {
+                self.get_ref(id)
+                    .map(|hop| self.private_runtime(&hop.node, &owner, None))
+            },
+            Arc::new(route::QuicPrefixes::with_owner(Arc::clone(&owner))),
+            true,
+        )
+        .map(|runtime| EphemeralRouteGuard(Some(runtime)))
+        .ok_or(RuntimeRegistryError::ChainBinding)
     }
 
     pub(crate) fn ephemeral_guarded_after_admission(&self, node: &Node) -> EphemeralRuntimeGuard {
@@ -1293,6 +1372,13 @@ impl OutboundRuntimeRegistry {
                     .iter()
                     .any(|(id, runtime)| !moved_out.contains(id) && runtime.tasks_failed())
             }
+        }
+    }
+
+    /// Join speculative dials before an owner releases its physical socket policy.
+    pub async fn stop_background_dials(&self) {
+        if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
+            owner.close().await;
         }
     }
 

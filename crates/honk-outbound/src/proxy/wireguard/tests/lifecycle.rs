@@ -125,6 +125,58 @@ async fn a_conflicting_config_replaces_the_tunnel_and_closes_its_flows_without_b
 }
 
 #[tokio::test]
+async fn changing_tcp_congestion_control_keeps_identity_and_replaces_live_tunnel() {
+    use honk_config::datapath::TcpCongestionControl;
+
+    let fixture = Fixture::new().await;
+    let bbr_node = fixture.variant(|config| {
+        config.tcp_congestion_control = TcpCongestionControl::Bbr;
+    });
+    assert_eq!(fixture.node.derive_id(), bbr_node.derive_id());
+    assert_eq!(fixture.node.id, bbr_node.id);
+
+    let cubic_cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    let bbr_cfg = TunnelConfig::from_node(&bbr_node).unwrap();
+    assert_ne!(cubic_cfg, bbr_cfg);
+
+    let old = generation(&fixture.node);
+    let mut first = dial(&old, &fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut first, b"before-cc-change").await;
+    let old_tunnel = old
+        .get(&fixture.node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+
+    let new = successor(&old, &bbr_node);
+    let mut fresh = dial(&new, &bbr_node, ECHO).await.unwrap();
+    echo_roundtrip(&mut fresh, b"after-cc-change").await;
+    assert!(old_tunnel.is_dead());
+
+    let new_tunnel = new
+        .get(&bbr_node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+    assert!(!old_tunnel.same(&new_tunnel));
+    assert_eq!(
+        new_tunnel.0.cfg.wg.tcp_congestion_control,
+        TcpCongestionControl::Bbr
+    );
+
+    let error = tokio::time::timeout(TIMEOUT, first.stream.read(&mut [0; 8]))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(closed_by_runtime(&error), "{error:?}");
+    assert!(!ScoreOutcome::from_io_error(&error).is_node_failure());
+}
+
+#[tokio::test]
 async fn warming_completes_the_handshake_and_release_keeps_live_flows() {
     let fixture = Fixture::new().await;
     let generation = generation(&fixture.node);
@@ -639,7 +691,12 @@ async fn received_cookie_reply_does_not_roam() {
     let registry = Registry::new();
     let config = TunnelConfig::from_node(&fixture.node).unwrap();
     let tunnel = registry
-        .install(config, vec![original_addr], &Limits::new(DEFAULT_SHARE))
+        .install(
+            config,
+            vec![original_addr],
+            crate::util::current_network_epoch(),
+            &Limits::new(DEFAULT_SHARE),
+        )
         .await
         .unwrap();
     tunnel.0.with(|inner| inner.request_handshake());
@@ -690,7 +747,12 @@ async fn silent(
     let mut config = template.clone();
     config.wg.private_key = Some(wg_key(&key_pair().0));
     registry
-        .install(config, vec!["127.0.0.1:9".parse().unwrap()], limits)
+        .install(
+            config,
+            vec!["127.0.0.1:9".parse().unwrap()],
+            crate::util::current_network_epoch(),
+            limits,
+        )
         .await
 }
 
@@ -808,6 +870,7 @@ async fn a_flow_admitted_under_shared_pressure_still_progresses() {
         .install(
             TunnelConfig::from_node(&fixture.node).unwrap(),
             vec![fixture.peer.addr],
+            crate::util::current_network_epoch(),
             &limits,
         )
         .await
@@ -858,7 +921,12 @@ async fn an_unanswering_candidate_address_falls_back_to_the_next() {
         let config = TunnelConfig::from_node(&fixture.node).unwrap();
         let candidates = vec![dead.parse().unwrap(), fixture.peer.addr];
         let tunnel = registry
-            .install(config, candidates, &Limits::new(DEFAULT_SHARE))
+            .install(
+                config,
+                candidates,
+                crate::util::current_network_epoch(),
+                &Limits::new(DEFAULT_SHARE),
+            )
             .await
             .unwrap();
         assert!(tunnel.ready(Duration::from_secs(4)).await.is_ok(), "{dead}");
@@ -876,6 +944,7 @@ async fn a_tunnel_without_a_session_adopts_re_resolved_addresses() {
         .install(
             config,
             vec!["127.0.0.1:9".parse().unwrap()],
+            crate::util::current_network_epoch(),
             &Limits::new(DEFAULT_SHARE),
         )
         .await
@@ -941,6 +1010,7 @@ async fn local_flow_exhaustion_is_a_capacity_refusal_not_a_node_failure() {
         .install(
             TunnelConfig::from_node(&fixture.node).unwrap(),
             vec![fixture.peer.addr],
+            crate::util::current_network_epoch(),
             &limits,
         )
         .await
@@ -989,6 +1059,7 @@ async fn network_epoch_rebinds_one_wireguard_peer_and_never_swallows_refusal() {
         .install(
             cfg.clone(),
             vec!["[::1]:9".parse().unwrap(), fixture.peer.addr],
+            crate::util::current_network_epoch(),
             &Limits::new(DEFAULT_SHARE),
         )
         .await
@@ -1046,4 +1117,69 @@ async fn network_epoch_rebinds_one_wireguard_peer_and_never_swallows_refusal() {
     fork.shutdown().await;
     next.shutdown().await;
     next.shutdown_wireguard_tunnels().await;
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn wg_acquire_rejects_stale_epoch_during_resolve() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::wireguard::tests::lifecycle::wg_acquire_rejects_stale_epoch_during_resolve",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new().await;
+    let mut cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    cfg.host = "wg-acquire-epoch.example".into();
+    let registry = Registry::new();
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(
+        crate::test_support::EpochAdvanceResolver(fixture.peer.addr.ip()),
+    )));
+    let Err(err) = registry.acquire(cfg.clone()).await else {
+        panic!("stale epoch during acquire resolve must fail");
+    };
+    crate::bootstrap::set_node_host_resolver(None);
+    assert_eq!(
+        crate::fault::local_refusal(err.as_ref()),
+        Some(crate::fault::LocalRefusal::SocketProtection)
+    );
+    assert!(
+        !registry.contains(&cfg),
+        "stale-epoch resolve must not install a tunnel"
+    );
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn wg_take_resolve_due_ignores_stale_epoch_candidates() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::wireguard::tests::lifecycle::wg_take_resolve_due_ignores_stale_epoch_candidates",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new().await;
+    let mut cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    cfg.host = "wg-reresolve-epoch.example".into();
+    let registry = Registry::new();
+    let stale_addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let installed = registry
+        .install(
+            cfg.clone(),
+            vec![stale_addr],
+            crate::util::current_network_epoch(),
+            &Limits::new(DEFAULT_SHARE),
+        )
+        .await
+        .unwrap();
+    let _ = installed.0.handshake_timeout();
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(
+        crate::test_support::EpochAdvanceResolver(fixture.peer.addr.ip()),
+    )));
+    let acquired = registry.acquire(cfg).await.unwrap();
+    crate::bootstrap::set_node_host_resolver(None);
+    assert_eq!(
+        acquired.endpoint(),
+        stale_addr,
+        "stale-epoch re-resolve must not overwrite tunnel candidates"
+    );
+    registry.shutdown().await;
 }
